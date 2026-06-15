@@ -1,0 +1,245 @@
+;;; gptel-agent-tools-tests.el --- Tests for gptel-agent tools  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2025  Karthik Chikmagalur
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;;; Commentary:
+
+;; ERT suites over the pure-Elisp filesystem/system tools in
+;; gptel-agent-tools.el.  No LLM backend is required: each test drives a
+;; tool function directly and asserts on its return value and on the bytes
+;; it writes to disk.
+;;
+;; Run with test/run.sh, or:
+;;
+;;   <emacs> --batch -L <gptel> -L <gptel-agent> \
+;;     -l test/gptel-agent-tools-tests.el \
+;;     -f ert-run-tests-batch-and-exit
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'gptel-agent-tools)
+
+;;;; Fixtures
+
+(defmacro gptel-agent-tools-tests--in-temp-dir (&rest body)
+  "Run BODY with `default-directory' bound to a fresh temp dir.
+The directory (also bound to `dir') is deleted afterward.
+`temporary-file-directory' is rebound into it so any spill files the
+tools create are cleaned up too."
+  (declare (indent 0))
+  `(let* ((dir (file-name-as-directory (make-temp-file "gptel-agent-test" t)))
+          (default-directory dir)
+          (temporary-file-directory dir))
+     (unwind-protect (progn ,@body)
+       (delete-directory dir t))))
+
+(defun gptel-agent-tools-tests--write (name content)
+  "Write CONTENT to file NAME under `default-directory'.  Return its path."
+  (let ((path (expand-file-name name default-directory)))
+    (with-temp-buffer
+      (insert content)
+      (write-region nil nil path nil 'silent))
+    path))
+
+(defun gptel-agent-tools-tests--slurp (path)
+  "Return the literal byte contents of file at PATH."
+  (with-temp-buffer
+    (insert-file-contents-literally path)
+    (buffer-string)))
+
+(defun gptel-agent-tools-tests--pump-timers ()
+  "Fire any due timers in `timer-list'.
+Stock Emacs services timers inside `accept-process-output', but
+guilemacs's batch loop does not, so the tests pump them explicitly.  A
+no-op on stock Emacs (due timers will already have been removed)."
+  (let ((now (current-time)))
+    (dolist (timer (copy-sequence timer-list))
+      (when (and (timerp timer)
+                 (not (time-less-p now (timer--time timer))))
+        (ignore-errors (timer-event-handler timer))))))
+
+(defun gptel-agent-tools-tests--await (start-fn &optional max-secs)
+  "Run async tool START-FN and return the value it passes to its callback.
+START-FN is called with a single argument, the callback.  Pumps the
+event loop (and any due timers) until the callback fires or MAX-SECS
+\(default 15) elapses.  Signals if it never fires."
+  (let ((done nil) (result nil) (max-secs (or max-secs 15)))
+    (funcall start-fn (lambda (out) (setq result out done t)))
+    (let ((deadline (+ (float-time) max-secs)))
+      (while (and (not done) (< (float-time) deadline))
+        (accept-process-output nil 0.1)
+        (gptel-agent-tools-tests--pump-timers)))
+    (unless done (error "Async tool callback never fired"))
+    result))
+
+;;;; Write
+
+(ert-deftest gptel-agent-tools-write-file-basic ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (gptel-agent--write-file dir "new.txt" "hello\nworld\n")
+    (should (equal (gptel-agent-tools-tests--slurp (expand-file-name "new.txt" dir))
+                   "hello\nworld\n"))))
+
+(ert-deftest gptel-agent-tools-write-file-rejects-non-string ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (should-error (gptel-agent--write-file dir "x.txt" 42))))
+
+;;;; Read
+
+(ert-deftest gptel-agent-tools-read-whole-file ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\nl3\n")))
+      (should (equal (gptel-agent--read-file-lines p nil nil) "l1\nl2\nl3\n")))))
+
+(ert-deftest gptel-agent-tools-read-line-range ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\nl3\nl4\nl5\n")))
+      ;; Inclusive on both ends: lines 2..4.
+      (should (equal (gptel-agent--read-file-lines p 2 4) "l2\nl3\nl4\n")))))
+
+(ert-deftest gptel-agent-tools-read-too-large-rejected ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel-agent-read-file-size-threshold 0) ;reject any non-empty file
+          (p (gptel-agent-tools-tests--write "big.txt" "data\n")))
+      (should-error (gptel-agent--read-file-lines p nil nil)))))
+
+(ert-deftest gptel-agent-tools-read-directory-rejected ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (should-error (gptel-agent--read-file-lines dir nil nil))))
+
+;;;; Insert
+
+(ert-deftest gptel-agent-tools-insert-at-start ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\n")))
+      (gptel-agent--insert-in-file p 0 "top\n")
+      (should (equal (gptel-agent-tools-tests--slurp p) "top\nl1\nl2\n")))))
+
+(ert-deftest gptel-agent-tools-insert-at-end ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\n")))
+      (gptel-agent--insert-in-file p -1 "bottom")
+      (should (equal (gptel-agent-tools-tests--slurp p) "l1\nl2\nbottom")))))
+
+;;;; Edit (string-replacement mode)
+
+(ert-deftest gptel-agent-tools-edit-string-basic ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "foo bar baz\n")))
+      (gptel-agent--edit-files p "bar" "QUX")
+      (should (equal (gptel-agent-tools-tests--slurp p) "foo QUX baz\n")))))
+
+(ert-deftest gptel-agent-tools-edit-string-ambiguous-errors ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "dup dup\n")))
+      (should-error (gptel-agent--edit-files p "dup" "X")))))
+
+(ert-deftest gptel-agent-tools-edit-string-not-found-errors ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "abc\n")))
+      (should-error (gptel-agent--edit-files p "missing" "X")))))
+
+(ert-deftest gptel-agent-tools-edit-string-multiline ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "start\nMARK\nend\n")))
+      (gptel-agent--edit-files p "MARK" "line1\nline2")
+      (should (equal (gptel-agent-tools-tests--slurp p)
+                     "start\nline1\nline2\nend\n")))))
+
+;; Issue #3: backslash sequences must round-trip byte-identically.  Before the
+;; fix, `replace-match' interpreted \1 \& \\ in the replacement and corrupted
+;; the file even though the call "succeeded".
+(ert-deftest gptel-agent-tools-edit-backslash-roundtrip ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((new "before \\1 \\& \\\\ \\n end") ;literal: before \1 \& \\ \n end
+           (p (gptel-agent-tools-tests--write "a.txt" "REPLACE_ME\n")))
+      (gptel-agent--edit-files p "REPLACE_ME" new)
+      (should (equal (gptel-agent-tools-tests--slurp p) (concat new "\n"))))))
+
+(ert-deftest gptel-agent-tools-edit-backslash-windows-path ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((new "C:\\Users\\foo\\bar")
+           (p (gptel-agent-tools-tests--write "a.txt" "PATH\n")))
+      (gptel-agent--edit-files p "PATH" new)
+      (should (equal (gptel-agent-tools-tests--slurp p) (concat new "\n"))))))
+
+;;;; Mkdir
+
+(ert-deftest gptel-agent-tools-make-directory ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (gptel-agent--make-directory dir "sub/nested")
+    (should (file-directory-p (expand-file-name "sub/nested" dir)))))
+
+;;;; Truncate-buffer / inline-vs-file threshold (issues #6, #11)
+
+(ert-deftest gptel-agent-tools-truncate-threshold-boundary ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel-agent-truncate-threshold 100))
+      ;; At/under threshold: buffer left untouched, returns nil.
+      (with-temp-buffer
+        (insert (make-string 100 ?x))
+        (should (null (gptel-agent--truncate-buffer "t")))
+        (should (equal (buffer-string) (make-string 100 ?x))))
+      ;; Over threshold: spilled to a temp file with a pointer back.
+      (with-temp-buffer
+        (dotimes (i 50) (insert (format "row %d\n" i)))
+        (should (> (buffer-size) 100))
+        (gptel-agent--truncate-buffer "t" 5)
+        (should (string-match-p "results too large" (buffer-string)))
+        (should (string-match-p "Use Read tool" (buffer-string)))))))
+
+;;;; Bash (issue #6): output capping + timeout
+
+(ert-deftest gptel-agent-tools-bash-basic ()
+  (skip-unless (fboundp 'make-process))
+  (let ((out (gptel-agent-tools-tests--await
+              (lambda (cb) (gptel-agent--execute-bash cb "echo hello-bash")))))
+    (should (string-match-p "hello-bash" out))))
+
+(ert-deftest gptel-agent-tools-bash-nonzero-exit ()
+  (skip-unless (fboundp 'make-process))
+  (let ((out (gptel-agent-tools-tests--await
+              (lambda (cb) (gptel-agent--execute-bash cb "exit 3")))))
+    (should (string-match-p "exit code 3" out))))
+
+(ert-deftest gptel-agent-tools-bash-output-capped ()
+  (skip-unless (fboundp 'make-process))
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel-agent-truncate-threshold 500))
+      (let ((out (gptel-agent-tools-tests--await
+                  (lambda (cb)
+                    (gptel-agent--execute-bash cb "for i in $(seq 1 2000); do echo line $i; done")))))
+        (should (string-match-p "results too large" out))
+        (should (string-match-p "Use Read tool" out))))))
+
+(ert-deftest gptel-agent-tools-bash-timeout ()
+  (skip-unless (fboundp 'make-process))
+  (let ((gptel-agent-bash-timeout 1))
+    (let ((out (gptel-agent-tools-tests--await
+                (lambda (cb) (gptel-agent--execute-bash cb "sleep 30"))
+                10)))
+      (should (string-match-p "timed out" out)))))
+
+;;;; Grep
+
+(ert-deftest gptel-agent-tools-grep-finds-match ()
+  ;; A plain guard rather than `skip-unless': the latter spuriously marks
+  ;; this test SKIPPED in-suite under guilemacs even when the condition is
+  ;; non-nil (works standalone — a guilemacs ERT divergence).  If no grepper
+  ;; is available the test passes trivially.
+  (when (or (executable-find "rg") (executable-find "grep")
+            (executable-find "git"))
+    (gptel-agent-tools-tests--in-temp-dir
+      (gptel-agent-tools-tests--write "code.el" "(defun target-fn () 1)\n")
+      (let ((out (gptel-agent--grep "target-fn" dir "*.el")))
+        (should (string-match-p "target-fn" out))))))
+
+(provide 'gptel-agent-tools-tests)
+;;; gptel-agent-tools-tests.el ends here

@@ -65,6 +65,31 @@ Default: 400 KB."
   :type 'integer
   :group 'gptel-agent)
 
+(defcustom gptel-agent-truncate-threshold 50000
+  "Size in characters above which a tool result is spilled to a temp file.
+
+Tool results (from Grep, Glob and Bash) larger than this are written to
+a temporary file and replaced with a truncated preview that the model
+must `Read' back.  Results at or below this size are returned inline.
+
+Inline results are immediately actionable, so prefer them: raising this
+keeps more results inline at the cost of context-window space.  Lower it
+if the model in use has a small context window.
+
+Default: 50000 characters."
+  :type 'integer
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-bash-timeout 120
+  "Timeout in seconds for Bash commands run by the agent.
+
+A command that runs longer than this is killed and its partial output
+reported, so a hung or runaway command cannot stall the agent loop.
+
+Default: 120 seconds."
+  :type 'integer
+  :group 'gptel-agent)
+
 (defcustom gptel-agent-preset nil
   "gptel preset to apply when calling sub-agents.
 
@@ -255,9 +280,17 @@ ARG-VALUES is the list of arguments for the tool call."
 (defun gptel-agent--execute-bash (callback command)
   "Execute COMMAND asynchronously in bash and call CALLBACK with output.
 
-CALLBACK is called with the command output string when the process finishes.
-COMMAND is the bash command string to execute."
+CALLBACK is called with the command output string when the process
+finishes.  COMMAND is the bash command string to execute.
+
+Output larger than `gptel-agent-truncate-threshold' is spilled to a temp
+file (see `gptel-agent--truncate-buffer') so a chatty command cannot
+flood the context window.  A command that runs longer than
+`gptel-agent-bash-timeout' seconds is killed and reported, so a hung or
+runaway command cannot stall the agent loop."
   (let* ((output-buffer (generate-new-buffer " *gptel-agent-bash*"))
+         (finished nil)                 ;guard against double callback
+         (timer nil)
          (proc (make-process
                 :name "gptel-agent-bash"
                 :buffer output-buffer
@@ -266,16 +299,38 @@ COMMAND is the bash command string to execute."
                 :file-handler t
                 :sentinel
                 (lambda (process _event)
-                  (when (memq (process-status process) '(exit signal))
+                  (when (and (not finished)
+                             (memq (process-status process) '(exit signal)))
+                    (setq finished t)
+                    (when timer (cancel-timer timer))
                     (let* ((exit-code (process-exit-status process))
                            (output (with-current-buffer (process-buffer process)
+                                     ;; Cap output: spill to a temp file if huge.
+                                     (gptel-agent--truncate-buffer "bash")
                                      (buffer-string))))
-                      (kill-buffer (process-buffer process))
+                      (when (buffer-live-p (process-buffer process))
+                        (kill-buffer (process-buffer process)))
                       (funcall callback
                                (if (zerop exit-code)
                                    output
                                  (format "Command failed with exit code %d:\nSTDOUT+STDERR:\n%s"
                                          exit-code output)))))))))
+    (setq timer
+          (run-at-time
+           gptel-agent-bash-timeout nil
+           (lambda ()
+             (when (and (not finished) (process-live-p proc))
+               (setq finished t)
+               (let ((partial (with-current-buffer output-buffer
+                                (gptel-agent--truncate-buffer "bash")
+                                (buffer-string))))
+                 (delete-process proc)
+                 (when (buffer-live-p output-buffer) (kill-buffer output-buffer))
+                 (funcall
+                  callback
+                  (format "Command timed out after %d seconds and was killed.\n\
+Partial output (STDOUT+STDERR):\n%s"
+                          gptel-agent-bash-timeout partial)))))))
     proc))
 
 ;;; Web tools
@@ -764,8 +819,16 @@ Signals:
               (if (save-excursion (search-forward old-str nil t))
                   (error "Error: Match is not unique.\
 Consider providing more context for the replacement, or a unified diff")
-                ;; TODO: More robust backspace escaping
-                (replace-match (string-replace  "\\" "\\\\" new-str-or-diff))
+                ;; Replace literally: delete the matched span and insert the
+                ;; replacement verbatim.  Using `replace-match' here would
+                ;; interpret backslash sequences (\\N, \\&, \\\\) in
+                ;; NEW-STR-OR-DIFF and silently corrupt regex/LaTeX/escape
+                ;; content; delete-region + insert avoids that entirely.
+                (let ((start (match-beginning 0))
+                      (end   (match-end 0)))
+                  (delete-region start end)
+                  (goto-char start)
+                  (insert new-str-or-diff))
                 (write-region nil nil path)
                 (format "Successfully replaced %s (truncated) with %s (truncated)"
                         (truncate-string-to-width old-str 20 nil nil t)
@@ -958,7 +1021,7 @@ PATH, FILENAME, and CONTENT must all be strings."
 
 ;;;; Find files using regexes
 (defun gptel-agent--truncate-buffer (prefix &optional max-lines)
-  "Truncate the current buffer if it exceeds 20000 chars.
+  "Truncate the current buffer if it exceeds `gptel-agent-truncate-threshold'.
 
 Save the full content to a temporary file and replace the buffer
 with a truncated preview when the size limit is exceeded.
@@ -966,7 +1029,7 @@ with a truncated preview when the size limit is exceeded.
 PREFIX is a string identifier for the temporary file name.
 MAX-LINES is the number of lines to keep, defaulting to 50."
   ;; Too large - save to temp file and return truncated info
-  (when (> (buffer-size) 20000)
+  (when (> (buffer-size) gptel-agent-truncate-threshold)
     (let* ((max-lines (or max-lines 50))
            (temp-file (make-nearby-temp-file
                        (format "gptel-agent-%s-%s" prefix
@@ -997,9 +1060,10 @@ PATH is the optional directory to search (defaults to current directory).
 DEPTH limits recursion depth when provided (non-negative integer).
 
 Returns a string listing matching files with full paths, sorted by
-modification time.  If the output is too large (>20000 chars), it writes
-the full results to a temporary file and returns a truncated version with
-instructions to use `Read' for the full contents.
+modification time.  If the output is too large (see
+`gptel-agent-truncate-threshold'), it writes the full results to a
+temporary file and returns a truncated version with instructions to use
+`Read' for the full contents.
 
 Raises an error if PATTERN is empty, PATH is not readable, or the
 `tree' executable is not found."
@@ -1491,6 +1555,10 @@ Use the provided file tools instead: `Read`, `Write`, `Edit`, \
 - Use absolute paths instead of cd when possible
 - For parallel commands, make multiple `Bash` calls in one message
 - Run tests, check your work or otherwise close the loop to verify changes you make.
+- Commands time out after a couple of minutes and are then killed, so avoid \
+long-running commands or run them with appropriate flags.
+- Very large output is truncated and spilled to a temp file you can `Read`; \
+prefer filtering output with pipes (head, tail, grep) to keep it small.
 
 EXAMPLES:
 - List files with details: 'ls -lah /path/to/dir'
