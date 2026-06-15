@@ -765,7 +765,7 @@ directory to create."
         (format "Directory %s created/verified in %s" name parent))
     (error "Error creating directory %s in %s:\n%S" name parent errdata)))
 
-(defun gptel-agent--edit-files (path &optional old-str new-str-or-diff diffp)
+(defun gptel-agent--edit-files (path &optional old-str new-str-or-diff diffp replace-all)
   "Replace text in file(s) at PATH using either string matching or unified diff.
 
 This function supports two distinct modes of operation:
@@ -773,7 +773,9 @@ This function supports two distinct modes of operation:
 1. STRING REPLACEMENT MODE (DIFFP is nil or :json-false):
    - Searches for OLD-STR in the file at PATH
    - Replaces it with NEW-STR-OR-DIFF
-   - Requires OLD-STR to match exactly once (uniquely) in the file
+   - By default requires OLD-STR to match exactly once (uniquely)
+   - With REPLACE-ALL non-nil (and not :json-false), replaces every
+     occurrence of OLD-STR instead of requiring a unique match
    - Only works on single files, not directories
 
 2. DIFF/PATCH MODE (when DIFFP is non-nil and not :json-false):
@@ -813,28 +815,48 @@ Signals:
         (when (file-directory-p path)
           (error "Error: String replacement is intended for single files, not directories (%s)"
                  path))
-        (with-temp-buffer
-          (insert-file-contents path)
-          (if (search-forward old-str nil t)
-              (if (save-excursion (search-forward old-str nil t))
-                  (error "Error: Match is not unique.\
-Consider providing more context for the replacement, or a unified diff")
-                ;; Replace literally: delete the matched span and insert the
-                ;; replacement verbatim.  Using `replace-match' here would
-                ;; interpret backslash sequences (\\N, \\&, \\\\) in
-                ;; NEW-STR-OR-DIFF and silently corrupt regex/LaTeX/escape
-                ;; content; delete-region + insert avoids that entirely.
-                (let ((start (match-beginning 0))
-                      (end   (match-end 0)))
-                  (delete-region start end)
-                  (goto-char start)
-                  (insert new-str-or-diff))
-                (write-region nil nil path)
-                (format "Successfully replaced %s (truncated) with %s (truncated)"
-                        (truncate-string-to-width old-str 20 nil nil t)
-                        (truncate-string-to-width new-str-or-diff 20 nil nil t)))
-            (error "Error: Could not find old_str \"%s\" in file %s"
-                   (truncate-string-to-width old-str 20) path))))
+        (unless old-str
+          (error "Required argument `old_str' missing for string replacement"))
+        ;; Replace literally throughout: delete each matched span and insert
+        ;; the replacement verbatim.  Using `replace-match' would interpret
+        ;; backslash sequences (\\N, \\&, \\\\) in NEW-STR-OR-DIFF and silently
+        ;; corrupt regex/LaTeX/escape content; delete-region + insert avoids
+        ;; that entirely.  Point lands after each insertion, so a NEW-STR that
+        ;; itself contains OLD-STR is not re-matched.
+        (cl-flet ((replace-here ()
+                    (let ((start (match-beginning 0)))
+                      (delete-region start (match-end 0))
+                      (goto-char start)
+                      (insert new-str-or-diff))))
+          (with-temp-buffer
+            (insert-file-contents path)
+            (goto-char (point-min))
+            (if (and replace-all (not (eq replace-all :json-false)))
+                ;; Replace every occurrence.
+                (let ((count 0))
+                  (while (search-forward old-str nil t)
+                    (replace-here)
+                    (cl-incf count))
+                  (if (zerop count)
+                      (error "Error: Could not find old_str \"%s\" in file %s"
+                             (truncate-string-to-width old-str 20) path)
+                    (write-region nil nil path)
+                    (format "Successfully replaced %d occurrence(s) of %s with %s"
+                            count
+                            (truncate-string-to-width old-str 20 nil nil t)
+                            (truncate-string-to-width new-str-or-diff 20 nil nil t))))
+              ;; Replace a single, unique occurrence.
+              (if (search-forward old-str nil t)
+                  (if (save-excursion (search-forward old-str nil t))
+                      (error "Error: Match is not unique.  Provide more context, \
+set `replace_all' to replace every match, or use a unified diff")
+                    (replace-here)
+                    (write-region nil nil path)
+                    (format "Successfully replaced %s (truncated) with %s (truncated)"
+                            (truncate-string-to-width old-str 20 nil nil t)
+                            (truncate-string-to-width new-str-or-diff 20 nil nil t)))
+                (error "Error: Could not find old_str \"%s\" in file %s"
+                       (truncate-string-to-width old-str 20) path))))))
     ;; Replacement by Diff
     (let ((default-directory (file-name-directory (expand-file-name path))))
       (unless (executable-find "patch" t)
@@ -1093,8 +1115,41 @@ Raises an error if PATTERN is empty, PATH is not readable, or the
       (buffer-string))))
 
 ;;;; Read files or directories
-(defun gptel-agent--read-file-lines (filename start-line end-line)
-  "Return lines START-LINE to END-LINE fom FILENAME."
+(defun gptel-agent--number-lines (text first-line)
+  "Return TEXT with each line prefixed by its line number, `cat -n' style.
+
+Numbering starts at FIRST-LINE.  The prefix is a right-aligned number
+followed by a tab.  This prefix is for the model's reference only; it is
+not part of the file's contents (so `Edit' `old_str' must not include
+it)."
+  (if (string-empty-p text)
+      text
+    (with-temp-buffer
+      (insert text)
+      (let* ((nlines (count-lines (point-min) (point-max)))
+             (width (length (number-to-string (+ first-line (max 0 (1- nlines))))))
+             ;; Build a fixed-width format like "%3d\t" -- guilemacs `format'
+             ;; does not support the `*' dynamic-width flag.
+             (fmt (format "%%%dd\t" width))
+             (n first-line))
+        (goto-char (point-min))
+        (while (not (eobp))
+          (insert (format fmt n))
+          (cl-incf n)
+          (forward-line 1)))
+      (buffer-string))))
+
+(defun gptel-agent--read-file-lines (filename &optional start-line end-line offset limit)
+  "Return lines START-LINE to END-LINE (both inclusive) from FILENAME.
+
+OFFSET and LIMIT are accepted as aliases: OFFSET is the line to start
+reading from (like START-LINE) and LIMIT is the number of lines to read.
+With no range given the whole file is read, subject to
+`gptel-agent-read-file-size-threshold'.
+
+Each returned line is prefixed with its line number (`cat -n' style) via
+`gptel-agent--number-lines'; the prefix is for reference only and is not
+part of the file's contents."
   (unless (file-readable-p filename)
     (error "Error: File %s is not readable" filename))
 
@@ -1104,6 +1159,11 @@ Raises an error if PATTERN is empty, PATH is not readable, or the
   (when (file-symlink-p filename)
     (setq filename (file-truename filename)))
 
+  ;; Accept Claude-Code-style offset/limit as aliases for start_line/end_line.
+  (when (and offset (not start-line)) (setq start-line offset))
+  (when (and limit (not end-line))
+    (setq end-line (+ (or start-line 1) limit -1)))
+
   (if (and (not start-line) (not end-line)) ;read full file
       (if (> (file-attribute-size (file-attributes filename))
              (* gptel-agent-read-file-size-threshold 1024))
@@ -1111,10 +1171,15 @@ Raises an error if PATTERN is empty, PATH is not readable, or the
                  gptel-agent-read-file-size-threshold)
         (with-temp-buffer
           (insert-file-contents filename)
-          (buffer-string)))
-    ;; TODO: Handle nil start-line OR nil end-line
+          (gptel-agent--number-lines (buffer-string) 1)))
+    ;; Normalize a partial range: missing start means line 1, missing end
+    ;; means "to end of file" (a huge end-line makes the loop below read to
+    ;; EOF and return).
+    (setq start-line (or start-line 1)
+          end-line   (or end-line most-positive-fixnum))
     (cl-decf start-line)
-    (let* ((file-size (nth 7 (file-attributes filename)))
+    (let* ((first-line (1+ start-line))  ;number lines from the requested start
+           (file-size (nth 7 (file-attributes filename)))
            (chunk-size (min file-size (* gptel-agent-read-file-size-threshold 1024)))
            (byte-offset 0) (line-offset (- end-line start-line)))
       (with-temp-buffer
@@ -1148,7 +1213,7 @@ Raises an error if PATTERN is empty, PATH is not readable, or the
                  filename nil byte-offset (+ byte-offset chunk-size))
                 (setq byte-offset (+ byte-offset chunk-size))))))
 
-        (buffer-string)))))
+        (gptel-agent--number-lines (buffer-string) first-line)))))
 
 (defun gptel-agent--grep (regex path &optional glob context-lines)
   "Search for REGEX in file or directory at PATH using ripgrep.
@@ -1718,7 +1783,9 @@ For the replacement, there are two methods:
 - Short replacements: Provide both `old_str` and `new_str`, in which case `old_str` \
 needs to exactly match one unique section of the original file, including any whitespace.  \
 Make sure to include enough context that the match is not ambiguous.  \
-The entire original string will be replaced with `new str`.
+The entire original string will be replaced with `new_str`.
+  - To replace every occurrence of `old_str` instead of requiring a unique \
+match, set `replace_all` to true.
 - Long or involved replacements: set the `diff` parameter to true and provide a unified diff \
 in `new_str`. `old_str` can be ignored.
 
@@ -1732,6 +1799,10 @@ Diff instructions:
 - The diff must be provided within fenced code blocks (=diff or =patch) and be in unified format.
 - The LLM should generate the diff such that the file paths within the diff \
   (e.g., '--- a/filename' '+++ b/filename') are appropriate for the 'path'.
+
+Note: `old_str` must be the file's actual text.  The line-number prefixes \
+that the \"Read\" tool adds to its output are NOT part of the file - do not \
+include them in `old_str`.
 
 To simply insert text at some line, use the \"Insert\" instead."
  :function #'gptel-agent--edit-files
@@ -1747,7 +1818,12 @@ To simply insert text at some line, use the \"Insert\" instead."
            :type string)
          ( :name "diff"
            :description "Whether the replacement is a string or a diff.  `true` for a diff, `false` otherwise."
-           :type boolean))
+           :type boolean)
+         ( :name "replace_all"
+           :description "Replace every occurrence of `old_str` rather than \
+requiring a unique match.  Ignored in diff mode.  Defaults to false."
+           :type boolean
+           :optional t))
  :category "gptel-agent"
  :confirm t
  :include t)
@@ -1757,7 +1833,11 @@ To simply insert text at some line, use the \"Insert\" instead."
  :description "Insert `new_str` after `line_number` in file at `path`.
 
 Use this tool for purely additive actions: adding text to a file at a \
-specific location with no changes to the surrounding context."
+specific location with no changes to the surrounding context.
+
+`line_number` refers to the file's own line numbering (as shown by the \
+\"Read\" tool's line-number prefixes); do not include those prefixes in \
+`new_str`."
  :function #'gptel-agent--insert-in-file
  :args '(( :name "path"
            :description "Path of file to edit."
@@ -1830,6 +1910,14 @@ Consider using the \"Grep\" tool to find the right range to read first.
 
 Reads the whole file if the line range is not provided.
 
+Output is returned with each line prefixed by its line number in `cat -n` \
+format (a number, then a tab, then the line).  These prefixes are for \
+your reference when addressing `Insert`/`Edit`; they are NOT part of the \
+file and must not be reproduced in `old_str` or written content.
+
+`offset` and `limit` are accepted as aliases for `start_line`/`end_line`: \
+`offset` is the line to start from and `limit` the number of lines to read.
+
 Files over %d KB in size can only be read by specifying a line range."
                       gptel-agent-read-file-size-threshold)
  :function #'gptel-agent--read-file-lines
@@ -1843,6 +1931,14 @@ Files over %d KB in size can only be read by specifying a line range."
          ( :name "end_line"
            :type integer
            :description "The line up to which to read, defaults to the end of the file."
+           :optional t)
+         ( :name "offset"
+           :type integer
+           :description "Alias for `start_line`: the line to start reading from."
+           :optional t)
+         ( :name "limit"
+           :type integer
+           :description "Number of lines to read, starting at `offset`/`start_line`."
            :optional t))
  :category "gptel-agent"
  :include t)

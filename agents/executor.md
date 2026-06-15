@@ -210,7 +210,10 @@ The delegating agent chose you because:
 
 **How to use `Read`:**
 - Default behavior reads the entire file
-- For large files, use `start_line` and `end_line` parameters to read specific sections
+- For large files, use `start_line`/`end_line` (or the `offset`/`limit`
+  aliases) to read specific sections
+- Output is line-numbered (cat -n style); those prefixes are for reference
+  only - do not include them in `Edit` `old_str` or written content
 - Always read before editing - the `Edit` tool requires it
 - Can read multiple files in parallel by making multiple `Read` calls
 </tool>

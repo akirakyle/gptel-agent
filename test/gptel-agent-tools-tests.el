@@ -93,16 +93,41 @@ event loop (and any due timers) until the callback fires or MAX-SECS
 
 ;;;; Read
 
+;; Issue #7: Read output is line-numbered (cat -n style).
 (ert-deftest gptel-agent-tools-read-whole-file ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\nl3\n")))
-      (should (equal (gptel-agent--read-file-lines p nil nil) "l1\nl2\nl3\n")))))
+      (should (equal (gptel-agent--read-file-lines p nil nil)
+                     "1\tl1\n2\tl2\n3\tl3\n")))))
 
 (ert-deftest gptel-agent-tools-read-line-range ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\nl3\nl4\nl5\n")))
-      ;; Inclusive on both ends: lines 2..4.
-      (should (equal (gptel-agent--read-file-lines p 2 4) "l2\nl3\nl4\n")))))
+      ;; Inclusive on both ends: lines 2..4, numbered from 2.
+      (should (equal (gptel-agent--read-file-lines p 2 4)
+                     "2\tl2\n3\tl3\n4\tl4\n")))))
+
+;; Issue #2: offset/limit aliases for start_line/end_line.
+(ert-deftest gptel-agent-tools-read-offset-limit ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\nl3\nl4\nl5\n")))
+      ;; offset 2, limit 2 -> lines 2 and 3.
+      (should (equal (gptel-agent--read-file-lines p nil nil 2 2)
+                     "2\tl2\n3\tl3\n")))))
+
+(ert-deftest gptel-agent-tools-read-start-to-eof ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "l1\nl2\nl3\n")))
+      ;; start_line given, end_line omitted -> to EOF.
+      (should (equal (gptel-agent--read-file-lines p 2 nil)
+                     "2\tl2\n3\tl3\n")))))
+
+(ert-deftest gptel-agent-tools-number-lines-width ()
+  ;; Right-aligned numbers when the count crosses a digit boundary.
+  (let ((text (mapconcat (lambda (i) (format "x%d" i)) (number-sequence 1 11) "\n")))
+    (should (equal (gptel-agent--number-lines text 1)
+                   (concat " 1\tx1\n 2\tx2\n 3\tx3\n 4\tx4\n 5\tx5\n 6\tx6\n"
+                           " 7\tx7\n 8\tx8\n 9\tx9\n10\tx10\n11\tx11")))))
 
 (ert-deftest gptel-agent-tools-read-too-large-rejected ()
   (gptel-agent-tools-tests--in-temp-dir
@@ -169,6 +194,25 @@ event loop (and any due timers) until the callback fires or MAX-SECS
            (p (gptel-agent-tools-tests--write "a.txt" "PATH\n")))
       (gptel-agent--edit-files p "PATH" new)
       (should (equal (gptel-agent-tools-tests--slurp p) (concat new "\n"))))))
+
+;; Issue #2: replace_all replaces every occurrence instead of erroring.
+(ert-deftest gptel-agent-tools-edit-replace-all ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "x A x A x\n")))
+      (gptel-agent--edit-files p "A" "B" nil t)
+      (should (equal (gptel-agent-tools-tests--slurp p) "x B x B x\n")))))
+
+(ert-deftest gptel-agent-tools-edit-replace-all-new-contains-old ()
+  ;; Replacement containing the search string must not re-match (no loop).
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "a a a\n")))
+      (gptel-agent--edit-files p "a" "aa" nil t)
+      (should (equal (gptel-agent-tools-tests--slurp p) "aa aa aa\n")))))
+
+(ert-deftest gptel-agent-tools-edit-replace-all-not-found-errors ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((p (gptel-agent-tools-tests--write "a.txt" "abc\n")))
+      (should-error (gptel-agent--edit-files p "zzz" "X" nil t)))))
 
 ;;;; Mkdir
 

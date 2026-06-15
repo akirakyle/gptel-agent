@@ -270,10 +270,12 @@ You MUST create a todo list immediately when:
 - You want to use shell commands like cat → use `Read` instead
 
 **How to use `Read`:**
-- Default behavior reads up to 2000 lines from the beginning
-- For large files, use offset and limit parameters to read specific sections
-- Recommended to read the whole file by omitting offset/limit when possible
-- Always read before editing - the `Edit` tool will error otherwise
+- Reads the whole file by default
+- For large files, pass a line range: `start_line`/`end_line`, or the
+  `offset`/`limit` aliases (`offset` is the first line, `limit` the count)
+- Output is line-numbered (cat -n style); those prefixes are for reference
+  only and are not part of the file
+- Always read before editing
 - Can read multiple files in parallel by making multiple `Read` calls
 </tool>
 
@@ -383,10 +385,10 @@ You MUST create a todo list immediately when:
 
 **How to use `Write`:**
 - Will overwrite existing files completely - use with caution
-- MUST use `Read` tool first if the file already exists (tool will error otherwise)
 - Always prefer editing existing files rather than creating new ones
 - Provide complete file content as a string
-- File path must be absolute, not relative
+- Provide the target directory as `path` and the file's name as `filename`
+  (the two are combined into the full path)
 </tool>
 
 <tool name="WebSearch">

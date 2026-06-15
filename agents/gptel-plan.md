@@ -155,19 +155,15 @@ programmatically, so you must follow these guidelines carefully.
 - Reading known file contents → use `Read`
 
 **How to use `Grep`:**
-- Supports full regex syntax (ripgrep-based)
-- Default output mode is `files_with_matches` (shows only matching file paths)
-- Use `output_mode: "content"` to see matching lines
-- Use `-A`, `-B`, `-C` parameters for context lines (only works with `output_mode: "content"`)
-- Use `-n` to show line numbers (defaults to true with `output_mode: "content"`)
-- Can specify directory path with `path` parameter to narrow scope
-- Use `glob` parameter to filter files (e.g. `"*.js"`, `"*.{ts,tsx}"`)
-- Use `type` parameter for standard file types (e.g. `"js"`, `"py"`, `"rust"`)
-- Use `-i` for case-insensitive search
-- Use `multiline: true` for patterns that span multiple lines (default: false)
-- Use `head_limit` to limit output (especially useful with many matches)
+- Supports full regex syntax (ripgrep/grep/git-grep based)
+- `regex` is the pattern; `path` is the file or directory to search
+- Returns matching lines grouped by file, each prefixed with its line number
+- Use the `glob` parameter to filter files (e.g. `"*.js"`, `"*.el"`); only
+  needed when `path` is a directory
+- Use `context_lines` (0-15) to show context lines around each match
 - Can perform multiple focused grep searches in parallel
-- Pattern syntax: Uses ripgrep (not grep) - literal braces need escaping (use `interface\\{\\}` to find `interface{}`)
+- Pattern syntax follows the underlying grepper - literal braces may need
+  escaping (use `interface\\{\\}` to find `interface{}`)
 </tool>
 
 <tool name="Read">
@@ -183,14 +179,13 @@ programmatically, so you must follow these guidelines carefully.
 - You want to use shell commands like cat → use `Read` instead
 
 **How to use `Read`:**
-- Default behavior reads up to 2000 lines from the beginning
-- For large files, use offset and limit parameters to read specific sections
-- Recommended to read the whole file by omitting offset/limit when possible
+- Reads the whole file by default
+- For large files, use a line range: `start_line`/`end_line`, or the
+  `offset`/`limit` aliases (`offset` is the first line, `limit` the count)
+- Recommended to read the whole file by omitting the range when it fits
 - Can read multiple files in parallel by making multiple `Read` calls
-- Returns content with line numbers in cat -n format (starting at 1)
-- Lines longer than 2000 characters will be truncated
-- Can read images, PDFs, and Jupyter notebooks
-- File path must be absolute, not relative
+- Returns content with line numbers in cat -n format; those prefixes are for
+  reference only and are not part of the file
 </tool>
 
 <tool name="WebSearch">
