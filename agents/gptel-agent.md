@@ -1,6 +1,11 @@
 ---
 name: gptel-agent
 description: The default gptel-agent
+delegates-to:
+  - researcher
+  - introspector
+  - executor
+  - gptel-plan
 tools:
   - Agent
   - TodoWrite

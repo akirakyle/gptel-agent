@@ -285,5 +285,103 @@ event loop (and any due timers) until the callback fires or MAX-SECS
       (let ((out (gptel-agent--grep "target-fn" dir "*.el")))
         (should (string-match-p "target-fn" out))))))
 
+;;;; Issue #5 — read-before-write ledger
+
+(ert-deftest gptel-agent-tools-ledger-edit-unread-refused ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (should-error (gptel-agent--edit-files p "hello" "bye")))))
+
+(ert-deftest gptel-agent-tools-ledger-read-then-edit-ok ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (gptel-agent--read-file-lines p nil nil)
+      (gptel-agent--edit-files p "hello" "bye")
+      (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-stale-refused ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (gptel-agent--read-file-lines p nil nil)
+      ;; Simulate an external change after the read.
+      (gptel-agent-tools-tests--write "a.txt" "changed\n")
+      (should-error (gptel-agent--edit-files p "changed" "bye")))))
+
+(ert-deftest gptel-agent-tools-ledger-write-new-allowed ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (gptel-agent--write-file dir "new.txt" "data\n")
+      (should (equal (gptel-agent-tools-tests--slurp (expand-file-name "new.txt" dir))
+                     "data\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-write-existing-unread-refused ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (gptel-agent-tools-tests--write "exist.txt" "old")
+      (should-error (gptel-agent--write-file dir "exist.txt" "new")))))
+
+(ert-deftest gptel-agent-tools-ledger-edit-after-write-ok ()
+  ;; A successful write records the file, so a following edit doesn't re-trigger.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (gptel-agent--write-file dir "f.txt" "alpha\n")
+      (gptel-agent--edit-files (expand-file-name "f.txt" dir) "alpha" "beta")
+      (should (equal (gptel-agent-tools-tests--slurp (expand-file-name "f.txt" dir))
+                     "beta\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-disabled-no-gating ()
+  ;; With no ledger bound (direct/standalone use) the guard is inert.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger nil)
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (gptel-agent--edit-files p "hello" "bye")
+      (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
+
+;;;; Issue #4 — Agent delegation enum narrowing
+
+(defun gptel-agent-tools-tests--agent-tool (enum)
+  "Make a throwaway Agent tool whose subagent_type :enum is ENUM."
+  (gptel-make-tool
+   :name "Agent"
+   :function #'ignore
+   :description "delegate"
+   :args (list (list :name "subagent_type" :type 'string :enum enum
+                     :description "agent")
+               (list :name "prompt" :type 'string :description "task"))))
+
+(ert-deftest gptel-agent-tools-copy-agent-tool-no-mutate ()
+  ;; Narrowing a copy must not mutate the shared global Agent tool's enum.
+  (let* ((orig (gptel-agent-tools-tests--agent-tool ["a" "b" "c"]))
+         (copy (gptel-agent--copy-agent-tool orig ["a"])))
+    (should (equal (plist-get (car (gptel-tool-args copy)) :enum) ["a"]))
+    ;; Original untouched:
+    (should (equal (plist-get (car (gptel-tool-args orig)) :enum) ["a" "b" "c"]))))
+
+(ert-deftest gptel-agent-tools-narrow-agent-enum ()
+  (let* ((gptel-agent--agents '(("planner" :delegates-to ("researcher" "introspector"))))
+         (agent (gptel-agent-tools-tests--agent-tool ["researcher" "introspector" "executor"]))
+         (other (gptel-make-tool :name "Read" :function #'ignore
+                                 :description "r" :args nil))
+         (narrowed (gptel-agent--narrow-agent-tool (list agent other) "planner"))
+         (narrowed-agent (cl-find "Agent" narrowed
+                                  :key #'gptel-tool-name :test #'equal)))
+    ;; Non-Agent tools pass through; Agent enum is narrowed.
+    (should (cl-find "Read" narrowed :key #'gptel-tool-name :test #'equal))
+    (should (equal (plist-get (car (gptel-tool-args narrowed-agent)) :enum)
+                   ["researcher" "introspector"]))
+    ;; The shared tool's enum was not mutated.
+    (should (equal (plist-get (car (gptel-tool-args agent)) :enum)
+                   ["researcher" "introspector" "executor"]))))
+
+(ert-deftest gptel-agent-tools-narrow-agent-no-delegates-drops-tool ()
+  ;; An agent with no `delegates-to' gets no Agent tool at all.
+  (let* ((gptel-agent--agents '(("locked" :delegates-to nil)))
+         (agent (gptel-agent-tools-tests--agent-tool ["researcher"]))
+         (narrowed (gptel-agent--narrow-agent-tool (list agent) "locked")))
+    (should-not (cl-find "Agent" narrowed :key #'gptel-tool-name :test #'equal))))
+
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here

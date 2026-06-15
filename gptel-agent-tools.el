@@ -668,6 +668,55 @@ diagnostics."
                       results))))))
       (string-join (nreverse results) "\n\n"))))
 
+;;; Read-before-write ledger
+;; Guards `Write'/`Edit' against clobbering a file the agent never read, or
+;; that changed on disk since it was last read.  The ledger maps a file's
+;; truename to a content hash, captured on `Read' and on successful writes, and
+;; lives in the per-request FSM info (exposed to these synchronous tools via the
+;; `gptel--current-tool-ledger' dynamic variable bound by gptel-core).  When no
+;; ledger is bound (e.g. the tool is called outside a request) the guard is a
+;; no-op, so direct/standalone use is unaffected.
+(defvar gptel--current-tool-ledger)
+
+(defun gptel-agent--file-content-hash (path)
+  "Return a content hash of regular file PATH, or nil if not hashable."
+  (when (and (file-regular-p path) (file-readable-p path))
+    (with-temp-buffer
+      (insert-file-contents-literally path)
+      (secure-hash 'sha256 (current-buffer)))))
+
+(defun gptel-agent--ledger-note (path)
+  "Record PATH's truename and current content hash in the read ledger.
+Called after a `Read' or a successful write.  No-op without a ledger or
+for non-regular files."
+  (when (and (boundp 'gptel--current-tool-ledger)
+             gptel--current-tool-ledger
+             (file-regular-p path))
+    (puthash (file-truename path)
+             (gptel-agent--file-content-hash path)
+             gptel--current-tool-ledger)))
+
+(defun gptel-agent--ledger-check (path)
+  "Signal an error if PATH may not be safely modified.
+
+Refuses to modify an existing regular file that was not read in this
+context, or whose on-disk content changed since it was last read or
+written.  A brand-new file (does not yet exist) and the no-ledger case are
+always allowed."
+  (when (and (boundp 'gptel--current-tool-ledger)
+             gptel--current-tool-ledger
+             (file-exists-p path)
+             (file-regular-p path))
+    (let* ((key (file-truename path))
+           (recorded (gethash key gptel--current-tool-ledger 'absent)))
+      (cond
+       ((eq recorded 'absent)
+        (error "Error: Refusing to modify %s: it has not been read in this \
+context.  Use the Read tool on it first so you edit its current contents" path))
+       ((not (equal recorded (gptel-agent--file-content-hash path)))
+        (error "Error: Refusing to modify %s: it changed on disk since you last \
+read it.  Read it again before editing" path))))))
+
 ;;; Filesystem tools
 ;;;; Make directories
 ;;;; Writing to files
@@ -809,6 +858,9 @@ Signals:
   (unless new-str-or-diff
     (error "Required argument `new_str' missing"))
 
+  ;; Read-before-write / staleness guard (no-op outside a request).
+  (gptel-agent--ledger-check path)
+
   (if (or (eq diffp :json-false) old-str)
       ;; Replacement by Text
       (progn
@@ -841,6 +893,7 @@ Signals:
                       (error "Error: Could not find old_str \"%s\" in file %s"
                              (truncate-string-to-width old-str 20) path)
                     (write-region nil nil path)
+                    (gptel-agent--ledger-note path)
                     (format "Successfully replaced %d occurrence(s) of %s with %s"
                             count
                             (truncate-string-to-width old-str 20 nil nil t)
@@ -852,6 +905,7 @@ Signals:
 set `replace_all' to replace every match, or use a unified diff")
                     (replace-here)
                     (write-region nil nil path)
+                    (gptel-agent--ledger-note path)
                     (format "Successfully replaced %s (truncated) with %s (truncated)"
                             (truncate-string-to-width old-str 20 nil nil t)
                             (truncate-string-to-width new-str-or-diff 20 nil nil t)))
@@ -1034,10 +1088,14 @@ PATH, FILENAME, and CONTENT must all be strings."
   (when-let* ((remote (file-remote-p default-directory)))
     (setq path (concat remote path)))
   (let ((full-path (expand-file-name filename path)))
+    ;; Read-before-overwrite / staleness guard (no-op outside a request, and
+    ;; for a brand-new file).
+    (gptel-agent--ledger-check full-path)
     (condition-case errdata
         (with-temp-buffer
           (insert content)
           (write-file full-path)
+          (gptel-agent--ledger-note full-path)
           (format "Created file %s in %s" filename path))
       (error "Error: Could not write file %s:\n%S" path errdata))))
 
@@ -1171,6 +1229,7 @@ part of the file's contents."
                  gptel-agent-read-file-size-threshold)
         (with-temp-buffer
           (insert-file-contents filename)
+          (gptel-agent--ledger-note filename)
           (gptel-agent--number-lines (buffer-string) 1)))
     ;; Normalize a partial range: missing start means line 1, missing end
     ;; means "to end of file" (a huge end-line makes the loop below read to
@@ -1213,6 +1272,7 @@ part of the file's contents."
                  filename nil byte-offset (+ byte-offset chunk-size))
                 (setq byte-offset (+ byte-offset chunk-size))))))
 
+        (gptel-agent--ledger-note filename)
         (gptel-agent--number-lines (buffer-string) first-line)))))
 
 (defun gptel-agent--grep (regex path &optional glob context-lines)
@@ -1529,6 +1589,41 @@ ARG-VALUES is a list: (type description prompt)"
        (concat msg (propertize "Waiting..." 'face 'warning) "\n"
                gptel-agent--hrule)))))
 
+(defun gptel-agent--copy-agent-tool (tool enum)
+  "Return a copy of the Agent TOOL with its subagent_type :enum set to ENUM.
+
+`gptel--copy-tool' is a shallow struct copier, so the :args plist holding
+the subagent_type :enum is deep-copied here; otherwise narrowing would
+mutate the shared global Agent tool that `gptel-agent-update' sets in
+place."
+  (let ((copy (gptel--copy-tool tool)))
+    (setf (gptel-tool-args copy)
+          (mapcar (lambda (arg)
+                    (if (equal (plist-get arg :name) "subagent_type")
+                        (plist-put (copy-sequence arg) :enum enum)
+                      arg))
+                  (gptel-tool-args tool)))
+    copy))
+
+(defun gptel-agent--narrow-agent-tool (tools agent-name)
+  "Return TOOLS with the Agent tool's subagent_type enum narrowed.
+
+The enum is restricted to AGENT-NAME's `delegates-to' frontmatter list, so
+a read-only agent cannot reach write tools transitively by delegating to a
+write agent.  If AGENT-NAME declares no `delegates-to', the Agent tool is
+dropped entirely (no delegation permitted).  Agents without the Agent tool
+are unaffected."
+  (let ((delegates (plist-get (cdr (assoc agent-name gptel-agent--agents))
+                              :delegates-to)))
+    (delq nil
+          (mapcar
+           (lambda (tool)
+             (if (equal (gptel-tool-name tool) "Agent")
+                 (and delegates
+                      (gptel-agent--copy-agent-tool tool (vconcat delegates)))
+               tool))
+           tools))))
+
 (defun gptel-agent--task (main-cb agent-type description prompt)
   "Call a gptel agent to do specific compound tasks.
 
@@ -1546,7 +1641,11 @@ PROMPT is the detailed prompt instructing the agent on what is required."
                       (symbol (gptel-get-preset gptel-agent-preset))
                       (plist gptel-agent-preset))))
               (cdr (assoc agent-type gptel-agent--agents)))
-    (let* ((info (gptel-fsm-info gptel--fsm-last))
+    ;; Narrow the Agent tool's subagent_type enum to this agent's
+    ;; `delegates-to', so delegation can't be used as an escape hatch to
+    ;; tools the agent itself isn't allowed.
+    (let* ((gptel-tools (gptel-agent--narrow-agent-tool gptel-tools agent-type))
+           (info (gptel-fsm-info gptel--fsm-last))
            (where (or (plist-get info :tracking-marker)
                       (plist-get info :position)))
            (partial (format "%s result for task: %s\n\n"

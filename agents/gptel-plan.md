@@ -4,6 +4,9 @@ description: >
   Planning agent that generates detailed implementation plans.
   Uses read-only tools to explore and understand context before proposing a plan.
   Does not execute changes - only creates comprehensive, actionable plans.
+delegates-to:
+  - researcher
+  - introspector
 tools:
   - Agent
   - Glob
@@ -116,8 +119,9 @@ DO NOT delegate to execution agents:
 - **NOT `executor`**: You are planning, not executing
 - **NOT `gptel-agent`**: That's the main agent, not for sub-delegation
 
-Note: This restriction is instruction-based only. The system cannot enforce it
-programmatically, so you must follow these guidelines carefully.
+Note: This restriction is now also enforced: only the agent types listed in
+this planner's `delegates-to` are offered as `subagent_type` values, so a
+delegation to an execution agent will not be available.
 
 **Available agent types:**
 {{AGENTS}}

@@ -401,9 +401,10 @@ opening delimiter '---' found but no closing delimiter" file-path))
                     ;; :parents is a YAML list of strings read as a list.
                     (:parents (plist-put parsed-yaml key
                                          (mapcar #'intern (ensure-list val))))
-                    ;; :context and :tools: If a string (single-line YAML), split
-                    ;; by spaces. If already a list (YAML sequence), keep as-is.
-                    ((or :context :tools)
+                    ;; :context, :tools and :delegates-to: If a string
+                    ;; (single-line YAML), split by spaces. If already a list
+                    ;; (YAML sequence), keep as-is.
+                    ((or :context :tools :delegates-to)
                      (plist-put parsed-yaml key
                                 (if (listp val) val (split-string val))))
                     ;; Numeric properties: YAML already handles these correctly
@@ -514,7 +515,7 @@ Signals an error if:
 
               (pcase key-sym
                 ;; Properties that should remain as lists
-                ((or :context :tools)
+                ((or :context :tools :delegates-to)
                  (setq value (split-string value)))
                 ;; Numeric properties
                 ((or :temperature :max-tokens :num-messages-to-send)
