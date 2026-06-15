@@ -199,20 +199,20 @@ event loop (and any due timers) until the callback fires or MAX-SECS
 (ert-deftest gptel-agent-tools-edit-replace-all ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((p (gptel-agent-tools-tests--write "a.txt" "x A x A x\n")))
-      (gptel-agent--edit-files p "A" "B" nil t)
+      (gptel-agent--edit-files p "A" "B" t)
       (should (equal (gptel-agent-tools-tests--slurp p) "x B x B x\n")))))
 
 (ert-deftest gptel-agent-tools-edit-replace-all-new-contains-old ()
   ;; Replacement containing the search string must not re-match (no loop).
   (gptel-agent-tools-tests--in-temp-dir
     (let ((p (gptel-agent-tools-tests--write "a.txt" "a a a\n")))
-      (gptel-agent--edit-files p "a" "aa" nil t)
+      (gptel-agent--edit-files p "a" "aa" t)
       (should (equal (gptel-agent-tools-tests--slurp p) "aa aa aa\n")))))
 
 (ert-deftest gptel-agent-tools-edit-replace-all-not-found-errors ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((p (gptel-agent-tools-tests--write "a.txt" "abc\n")))
-      (should-error (gptel-agent--edit-files p "zzz" "X" nil t)))))
+      (should-error (gptel-agent--edit-files p "zzz" "X" t)))))
 
 ;;;; Mkdir
 

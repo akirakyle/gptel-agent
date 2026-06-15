@@ -723,32 +723,17 @@ read it.  Read it again before editing" path))))))
 (defun gptel-agent--edit-files-preview-setup (arg-values _info)
   "Insert tool call preview for ARG-VALUES for \"Edit\" tool."
   (pcase-let ((from (point)) (files-affected) (description)
-              (`(,path ,old-str ,new-str-or-diff ,diffp) arg-values))
+              (`(,path ,old-str ,new-str . ,_) arg-values))
 
-    (if (and diffp (not (eq diffp :json-false)))
-        (progn                          ;Patch
-          (insert new-str-or-diff)
-          (save-excursion
-            (while (re-search-backward "^\\+\\+\\+ \\(.*\\)$" from t)
-              (push (match-string 1) files-affected))
-            (goto-char from)
-            (when (looking-at "^ *```\\(diff\\|patch\\)\\s-*\n")
-              (delete-region (match-beginning 0) (match-end 0))))
-          (skip-chars-backward " \t\r\n")
-          (when (looking-back "^ *```\\s-*\\'" (line-beginning-position))
-            (delete-region (line-beginning-position) (line-end-position)))
-          (setq description "Patch")
-          (require 'diff-mode)
-          (gptel-agent--fontify-block 'diff-mode from (point)))
-      (when old-str                     ;Text replacement
-        (push path files-affected)
-        (setq description "ReplaceIn")
-        (insert
-         (propertize old-str 'font-lock-face 'diff-removed
-                     'line-prefix (propertize "-" 'face 'diff-removed))
-         "\n" (propertize new-str-or-diff 'font-lock-face 'diff-added
-                          'line-prefix (propertize "+" 'face 'diff-added))
-         "\n")))
+    (when old-str                       ;Text replacement
+      (push path files-affected)
+      (setq description "ReplaceIn")
+      (insert
+       (propertize old-str 'font-lock-face 'diff-removed
+                   'line-prefix (propertize "-" 'face 'diff-removed))
+       "\n" (propertize new-str 'font-lock-face 'diff-added
+                        'line-prefix (propertize "+" 'face 'diff-added))
+       "\n"))
     (insert "\n")
     (font-lock-append-text-property
      from (1- (point)) 'font-lock-face (gptel-agent--block-bg))
@@ -763,41 +748,6 @@ read it.  Read it again before editing" path))))))
                       files-affected " ")
        ")\n"))
     (gptel-agent--confirm-overlay from (point) t)))
-
-(defun gptel-agent--fix-patch-headers ()
-  "Fix line numbers in hunks in diff at point."
-  ;; Find and process each hunk header
-  (while (re-search-forward "^@@ -\\([0-9]+\\),\\([0-9]+\\) +\\+\\([0-9]+\\),\\([0-9]+\\) @@" nil t)
-    (let ((hunk-start (line-beginning-position))
-          (orig-line (string-to-number (match-string 1)))
-          (new-line (string-to-number (match-string 3)))
-          (orig-count 0)
-          (new-count 0))
-
-      ;; Count lines in this hunk until we hit the next @@ or EOF
-      (goto-char hunk-start)
-      (forward-line 1)
-      (save-match-data
-        (while (and (not (eobp))
-                    (not (looking-at-p "^@@")))
-          (cond
-           ;; Removed lines (not ---)
-           ((looking-at-p "^-[^-]")
-            (cl-incf orig-count))
-           ;; Added lines (not +++)
-           ((looking-at-p "^\\+[^+]")
-            (cl-incf new-count))
-           ;; Context lines (space at start)
-           ((looking-at-p "^ ")
-            (cl-incf orig-count)
-            (cl-incf new-count)))
-          (forward-line 1)))
-
-      ;; Replace the hunk header with corrected counts
-      (goto-char hunk-start)
-      (delete-line)
-      (insert (format "@@ -%d,%d +%d,%d @@\n"
-                      orig-line orig-count new-line new-count)))))
 
 ;;;; Create a directory
 (defun gptel-agent--make-directory (parent name)
@@ -814,164 +764,73 @@ directory to create."
         (format "Directory %s created/verified in %s" name parent))
     (error "Error creating directory %s in %s:\n%S" name parent errdata)))
 
-(defun gptel-agent--edit-files (path &optional old-str new-str-or-diff diffp replace-all)
-  "Replace text in file(s) at PATH using either string matching or unified diff.
+(defun gptel-agent--edit-files (path &optional old-str new-str replace-all)
+  "Replace text in the single file at PATH by exact string matching.
 
-This function supports two distinct modes of operation:
+Searches for OLD-STR in PATH and replaces it with NEW-STR.  By default
+OLD-STR must match exactly once (uniquely); with REPLACE-ALL non-nil,
+every occurrence is replaced.  Operates on one file only -- to change
+several files, call this tool once per file (calls issued in a single
+response run in parallel).
 
-1. STRING REPLACEMENT MODE (DIFFP is nil or :json-false):
-   - Searches for OLD-STR in the file at PATH
-   - Replaces it with NEW-STR-OR-DIFF
-   - By default requires OLD-STR to match exactly once (uniquely)
-   - With REPLACE-ALL non-nil (and not :json-false), replaces every
-     occurrence of OLD-STR instead of requiring a unique match
-   - Only works on single files, not directories
+Error conditions: PATH not readable, PATH is a directory, OLD-STR not
+found, or (without REPLACE-ALL) OLD-STR matches more than once.
 
-2. DIFF/PATCH MODE (when DIFFP is non-nil and not :json-false):
-   - Applies NEW-STR-OR-DIFF as a unified diff using the `patch` command
-   - Works on both single files and directories
-   - OLD-STR is ignored in this mode
-   - NEW-STR-OR-DIFF can contain the diff in fenced code blocks
-     (=diff or =patch)
-   - Uses the -N (--forward) option to ignore already-applied patches
-
-PATH - File or directory path to modify (must be readable)
-OLD-STR - (String mode only) Exact text to find and replace
-NEW-STR-OR-DIFF - Replacement text (string mode) or unified diff (diff mode)
-DIFFP - If non-nil (and not :json-false), use diff/patch mode
-
-Error Conditions:
-  - PATH not readable
-  - (String mode) PATH is a directory
-  - (String mode) OLD-STR not found in file
-  - (String mode) OLD-STR matches multiple times (ambiguous)
-  - (Diff mode) patch command fails (exit status non-zero)
-
-Returns:
-  Success message string describing what was changed
-
-Signals:
-  error - On any failure condition (caught and displayed by gptel)"
+Returns a success message; signals an error on failure (caught and
+displayed by gptel)."
   (unless (file-readable-p path)
-    (error "Error: File or directory %s is not readable" path))
-
-  (unless new-str-or-diff
+    (error "Error: File %s is not readable" path))
+  (unless old-str
+    (error "Required argument `old_str' missing"))
+  (unless new-str
     (error "Required argument `new_str' missing"))
+  (when (file-directory-p path)
+    (error "Error: Edit operates on a single file, not a directory (%s)" path))
 
   ;; Read-before-write / staleness guard (no-op outside a request).
   (gptel-agent--ledger-check path)
 
-  (if (or (eq diffp :json-false) old-str)
-      ;; Replacement by Text
-      (progn
-        (when (file-directory-p path)
-          (error "Error: String replacement is intended for single files, not directories (%s)"
-                 path))
-        (unless old-str
-          (error "Required argument `old_str' missing for string replacement"))
-        ;; Replace literally throughout: delete each matched span and insert
-        ;; the replacement verbatim.  Using `replace-match' would interpret
-        ;; backslash sequences (\\N, \\&, \\\\) in NEW-STR-OR-DIFF and silently
-        ;; corrupt regex/LaTeX/escape content; delete-region + insert avoids
-        ;; that entirely.  Point lands after each insertion, so a NEW-STR that
-        ;; itself contains OLD-STR is not re-matched.
-        (cl-flet ((replace-here ()
-                    (let ((start (match-beginning 0)))
-                      (delete-region start (match-end 0))
-                      (goto-char start)
-                      (insert new-str-or-diff))))
-          (with-temp-buffer
-            (insert-file-contents path)
-            (goto-char (point-min))
-            (if (and replace-all (not (eq replace-all :json-false)))
-                ;; Replace every occurrence.
-                (let ((count 0))
-                  (while (search-forward old-str nil t)
-                    (replace-here)
-                    (cl-incf count))
-                  (if (zerop count)
-                      (error "Error: Could not find old_str \"%s\" in file %s"
-                             (truncate-string-to-width old-str 20) path)
-                    (write-region nil nil path)
-                    (gptel-agent--ledger-note path)
-                    (format "Successfully replaced %d occurrence(s) of %s with %s"
-                            count
-                            (truncate-string-to-width old-str 20 nil nil t)
-                            (truncate-string-to-width new-str-or-diff 20 nil nil t))))
-              ;; Replace a single, unique occurrence.
-              (if (search-forward old-str nil t)
-                  (if (save-excursion (search-forward old-str nil t))
-                      (error "Error: Match is not unique.  Provide more context, \
-set `replace_all' to replace every match, or use a unified diff")
-                    (replace-here)
-                    (write-region nil nil path)
-                    (gptel-agent--ledger-note path)
-                    (format "Successfully replaced %s (truncated) with %s (truncated)"
-                            (truncate-string-to-width old-str 20 nil nil t)
-                            (truncate-string-to-width new-str-or-diff 20 nil nil t)))
+  ;; Replace literally: delete each matched span and insert the replacement
+  ;; verbatim.  `replace-match' would interpret backslash sequences (\\N, \\&,
+  ;; \\\\) in NEW-STR and silently corrupt regex/LaTeX/escape content.  Point
+  ;; lands after each insertion, so a NEW-STR containing OLD-STR is not
+  ;; re-matched.
+  (cl-flet ((replace-here ()
+              (let ((start (match-beginning 0)))
+                (delete-region start (match-end 0))
+                (goto-char start)
+                (insert new-str))))
+    (with-temp-buffer
+      (insert-file-contents path)
+      (goto-char (point-min))
+      (if replace-all
+          ;; Replace every occurrence.
+          (let ((count 0))
+            (while (search-forward old-str nil t)
+              (replace-here)
+              (cl-incf count))
+            (if (zerop count)
                 (error "Error: Could not find old_str \"%s\" in file %s"
-                       (truncate-string-to-width old-str 20) path))))))
-    ;; Replacement by Diff
-    (let ((default-directory (file-name-directory (expand-file-name path))))
-      (unless (executable-find "patch" t)
-        (error "Error: Command \"patch\" not available, cannot apply diffs.\
-Use string replacement instead"))
-      (let* ((out-buf-name (generate-new-buffer-name "*patch-stdout*"))
-             ;; (err-buf-name (generate-new-buffer-name "*patch-stderr*"))
-             (target-file (expand-file-name path))
-             (diff-file (make-nearby-temp-file "gptel-agent-diff-" nil ".patch"))
-             (exit-status -1)           ; Initialize to a known non-zero value
-             ;; (result-error "")
-             (result-output ""))
-        (unwind-protect
-            (let ((patch-options '("--forward" "--verbose")))
-              (with-temp-message
-                  (format "Applying diff to: `%s` with options: %s"
-                          target-file patch-options)
-                (with-temp-buffer
-                  (insert new-str-or-diff)
-                  ;; Insert trailing newline, required by patch
-                  (unless (eq (char-before (point-max)) ?\n)
-                    (goto-char (point-max))
-                    (insert "\n"))
-                  (goto-char (point-min))
-                  ;; Remove code fences, if present
-                  (when (looking-at-p "^ *```diff\n")
-                    (save-excursion
-                      (delete-line)
-                      (goto-char (point-max))
-                      (forward-line -1) ;guaranteed to be at a blank newline
-                      (when (looking-at-p "^ *```") (delete-line))))
-                  ;; Fix line numbers in hunk headers
-                  (gptel-agent--fix-patch-headers)
-                  (write-region nil nil diff-file nil 'silent))
-
-                (setq exit-status
-                      (apply #'process-file "patch" (file-local-name diff-file)
-                             (list out-buf-name t) ; stdout/stderr buffer name
-                             nil patch-options)))
-
-              ;; Retrieve content from buffers using their names
-              (when-let* ((stdout-buf (get-buffer out-buf-name)))
-                (when (buffer-live-p stdout-buf)
-                  (with-current-buffer stdout-buf
-                    (setq result-output (buffer-string)))))
-
-              (if (= exit-status 0)
-                  (format "Diff successfully applied to %s.
-Patch command options: %s
-Patch STDOUT:\n%s"
-                          target-file patch-options result-output)
-                ;; Signal an Elisp error, which gptel will catch and display.
-                ;; The arguments to 'error' become the error message.
-                (error "Error: Failed to apply diff to %s (exit status %s).
-Patch command options: %s
-Patch STDOUT:\n%s"
-                       target-file exit-status patch-options
-                       result-output)))
-          (let ((stdout-buf-obj (get-buffer out-buf-name))) ;Clean up
-            (when (buffer-live-p stdout-buf-obj) (kill-buffer stdout-buf-obj)))
-          (when (file-exists-p diff-file) (delete-file diff-file)))))))
+                       (truncate-string-to-width old-str 20) path)
+              (write-region nil nil path)
+              (gptel-agent--ledger-note path)
+              (format "Successfully replaced %d occurrence(s) of %s with %s"
+                      count
+                      (truncate-string-to-width old-str 20 nil nil t)
+                      (truncate-string-to-width new-str 20 nil nil t))))
+        ;; Replace a single, unique occurrence.
+        (if (search-forward old-str nil t)
+            (if (save-excursion (search-forward old-str nil t))
+                (error "Error: Match is not unique.  Provide more context, or \
+set `replace_all' to replace every match")
+              (replace-here)
+              (write-region nil nil path)
+              (gptel-agent--ledger-note path)
+              (format "Successfully replaced %s (truncated) with %s (truncated)"
+                      (truncate-string-to-width old-str 20 nil nil t)
+                      (truncate-string-to-width new-str 20 nil nil t)))
+          (error "Error: Could not find old_str \"%s\" in file %s"
+                 (truncate-string-to-width old-str 20) path))))))
 
 (defun gptel-agent--insert-in-file-preview-setup (arg-values _info)
   "Preview setup for Insert.
@@ -1874,53 +1733,36 @@ too."
 (gptel-make-tool
  :name "Edit"
  :description
- "Replace text in one or more files.
+ "Replace text in a single file by exact string matching.
 
-To edit a single file, provide the file `path`.
+Provide the file `path`, the `old_str` to find, and the `new_str` to put \
+in its place.  `old_str` must match one unique section of the file \
+exactly, including all whitespace, so include enough surrounding context \
+that the match is unambiguous.  The matched text is replaced verbatim.
 
-For the replacement, there are two methods:
-- Short replacements: Provide both `old_str` and `new_str`, in which case `old_str` \
-needs to exactly match one unique section of the original file, including any whitespace.  \
-Make sure to include enough context that the match is not ambiguous.  \
-The entire original string will be replaced with `new_str`.
-  - To replace every occurrence of `old_str` instead of requiring a unique \
+- To replace every occurrence of `old_str` rather than requiring a unique \
 match, set `replace_all` to true.
-- Long or involved replacements: set the `diff` parameter to true and provide a unified diff \
-in `new_str`. `old_str` can be ignored.
+- To change several files, call this tool once per file.  Calls issued in \
+a single response run in parallel.
 
-To edit multiple files,
-- provide the directory path,
-- set the `diff` parameter to true
-- and provide a unified diff in `new_str`.
+`old_str` must be the file's actual text.  The line-number prefixes the \
+\"Read\" tool adds to its output are NOT part of the file - do not include \
+them in `old_str` or `new_str`.
 
-Diff instructions:
-
-- The diff must be provided within fenced code blocks (=diff or =patch) and be in unified format.
-- The LLM should generate the diff such that the file paths within the diff \
-  (e.g., '--- a/filename' '+++ b/filename') are appropriate for the 'path'.
-
-Note: `old_str` must be the file's actual text.  The line-number prefixes \
-that the \"Read\" tool adds to its output are NOT part of the file - do not \
-include them in `old_str`.
-
-To simply insert text at some line, use the \"Insert\" instead."
+To purely add text at a given line, use \"Insert\" instead."
  :function #'gptel-agent--edit-files
  :args '(( :name "path"
-           :description "File path or directory to edit"
+           :description "Path of the single file to edit"
            :type string)
          ( :name "old_str"
-           :description "Original string to replace.  If providing a unified diff, this should be false"
-           :type string
-           :optional t)
-         ( :name "new_str"
-           :description "Replacement string OR unified diff text"
+           :description "Exact original text to replace (must be unique unless `replace_all')"
            :type string)
-         ( :name "diff"
-           :description "Whether the replacement is a string or a diff.  `true` for a diff, `false` otherwise."
-           :type boolean)
+         ( :name "new_str"
+           :description "Replacement text"
+           :type string)
          ( :name "replace_all"
            :description "Replace every occurrence of `old_str` rather than \
-requiring a unique match.  Ignored in diff mode.  Defaults to false."
+requiring a unique match.  Defaults to false."
            :type boolean
            :optional t))
  :category "gptel-agent"
