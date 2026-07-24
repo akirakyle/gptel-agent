@@ -264,6 +264,17 @@ AGENT-SKILLS is a alist of skill names and associated plist as value
                      agent-skills "\n")
           "\n</available_skills>"))
 
+(defun gptel-agent--plist-without (plist &rest keys)
+  "Return a copy of PLIST omitting KEYS and their values.
+
+Used to drop gptel-agent-only frontmatter keys (notably `:delegates-to',
+which is consumed separately by `gptel-agent--task' delegation narrowing)
+before handing a plist to `gptel-make-preset', which warns about any key it
+does not recognize."
+  (cl-loop for (k v) on plist by #'cddr
+           unless (memq k keys)
+           nconc (list k v)))
+
 ;;;###autoload
 (defun gptel-agent-update ()
   "Update agents."
@@ -298,9 +309,11 @@ AGENT-SKILLS is a alist of skill names and associated plist as value
 
   ;; Apply gptel-agent preset if it exists
   (when-let* ((gptel-agent-plist (assoc-default "gptel-agent" gptel-agent--agents nil nil)))
-    (apply #'gptel-make-preset 'gptel-agent gptel-agent-plist))
+    (apply #'gptel-make-preset 'gptel-agent
+           (gptel-agent--plist-without gptel-agent-plist :delegates-to)))
   (when-let* ((gptel-plan-plist (assoc-default "gptel-plan" gptel-agent--agents nil nil)))
-    (apply #'gptel-make-preset 'gptel-plan gptel-plan-plist))
+    (apply #'gptel-make-preset 'gptel-plan
+           (gptel-agent--plist-without gptel-plan-plist :delegates-to)))
   gptel-agent--agents)
 
 ;;; Sub-agent definition parsers for Markdown and Org
