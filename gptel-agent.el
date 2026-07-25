@@ -268,12 +268,29 @@ AGENT-SKILLS is a alist of skill names and associated plist as value
   "Return a copy of PLIST omitting KEYS and their values.
 
 Used to drop gptel-agent-only frontmatter keys (notably `:delegates-to',
-which is consumed separately by `gptel-agent--task' delegation narrowing)
-before handing a plist to `gptel-make-preset', which warns about any key it
-does not recognize."
+which is consumed separately by the delegation narrowing in
+`gptel-agent--preset-spec' and `gptel-agent--task') before handing a plist
+to `gptel-make-preset', which warns about any key it does not recognize."
   (cl-loop for (k v) on plist by #'cddr
            unless (memq k keys)
            nconc (list k v)))
+
+(defun gptel-agent--preset-spec (name plist)
+  "Return agent NAME's frontmatter PLIST as a `gptel-make-preset' spec.
+
+Drops the gptel-agent-only keys, and narrows the Agent tool in :tools to
+NAME's `delegates-to'.  Without that narrowing, an agent selected as a
+top-level preset would receive the *global* subagent_type enum and could
+delegate to any agent at all — so a read-only agent like `gptel-plan'
+could reach write tools through `executor'.  `gptel-agent--task' applies
+the same restriction to sub-agents it dispatches; this is the equivalent
+for the path where the user picks the agent directly."
+  (let ((spec (gptel-agent--plist-without plist :delegates-to)))
+    (if (plist-member spec :tools)
+        (plist-put spec :tools
+                   (gptel-agent--narrow-agent-tool
+                    (plist-get spec :tools) name))
+      spec)))
 
 ;;;###autoload
 (defun gptel-agent-update ()
@@ -307,13 +324,15 @@ does not recognize."
   (setf (plist-get (car (gptel-tool-args (gptel-get-tool "Agent"))) :enum)
         (vconcat (delete "gptel-agent" (mapcar #'car gptel-agent--agents))))
 
-  ;; Apply gptel-agent preset if it exists
+  ;; Apply gptel-agent preset if it exists.  Registered AFTER the global Agent
+  ;; enum is set above, so each preset's narrowed copy is taken from an
+  ;; up-to-date roster.
   (when-let* ((gptel-agent-plist (assoc-default "gptel-agent" gptel-agent--agents nil nil)))
     (apply #'gptel-make-preset 'gptel-agent
-           (gptel-agent--plist-without gptel-agent-plist :delegates-to)))
+           (gptel-agent--preset-spec "gptel-agent" gptel-agent-plist)))
   (when-let* ((gptel-plan-plist (assoc-default "gptel-plan" gptel-agent--agents nil nil)))
     (apply #'gptel-make-preset 'gptel-plan
-           (gptel-agent--plist-without gptel-plan-plist :delegates-to)))
+           (gptel-agent--preset-spec "gptel-plan" gptel-plan-plist)))
   gptel-agent--agents)
 
 ;;; Sub-agent definition parsers for Markdown and Org
