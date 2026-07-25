@@ -26,6 +26,12 @@
 (require 'cl-lib)
 (require 'gptel-agent-tools)
 
+;; Owned by gptel-agent.el, which the suite deliberately does not load.  The
+;; forward declaration in gptel-agent-tools.el is value-less, so it marks the
+;; symbol special only within THAT file; without this one the delegation tests
+;; below would `let'-bind it lexically and the tools would read a void global.
+(defvar gptel-agent--agents)
+
 ;;;; Fixtures
 
 (defmacro gptel-agent-tools-tests--in-temp-dir (&rest body)
