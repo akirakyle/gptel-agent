@@ -280,7 +280,9 @@ You MUST create a todo list immediately when:
   `offset`/`limit` aliases (`offset` is the first line, `limit` the count)
 - Output is line-numbered (cat -n style); those prefixes are for reference
   only and are not part of the file
-- Always read before editing
+- Always read a file before modifying it - `Edit`, `Insert` and `Write` all
+  require it, and refuse an unread file or one that changed on disk since
+  you read it
 - Can read multiple files in parallel by making multiple `Read` calls
 </tool>
 
@@ -389,6 +391,8 @@ You MUST create a todo list immediately when:
 - You haven't read the file first (if it exists) → `Read` first, then use `Edit`
 
 **How to use `Write`:**
+- MUST use `Read` first if the file already exists (the tool will error
+  otherwise) - `Write` is not a way around `Edit`'s read requirement
 - Will overwrite existing files completely - use with caution
 - Always prefer editing existing files rather than creating new ones
 - Provide complete file content as a string

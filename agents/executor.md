@@ -217,7 +217,9 @@ The delegating agent chose you because:
   aliases) to read specific sections
 - Output is line-numbered (cat -n style); those prefixes are for reference
   only - do not include them in `Edit` `old_str` or written content
-- Always read before editing - the `Edit` tool requires it
+- Always read a file before modifying it - `Edit`, `Insert` and `Write` all
+  require it, and refuse an unread file or one that changed on disk since
+  you read it
 - Can read multiple files in parallel by making multiple `Read` calls
 </tool>
 
@@ -272,7 +274,8 @@ The delegating agent chose you because:
 
 **How to use `Write`:**
 - Will overwrite existing files completely - use with caution
-- MUST use `Read` tool first if the file already exists (tool will error otherwise)
+- MUST use `Read` tool first if the file already exists (tool will error
+  otherwise) - `Write` is not a way around `Edit`'s read requirement
 - Always prefer editing existing files rather than creating new ones
 - Provide complete file content as a string
 </tool>

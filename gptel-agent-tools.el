@@ -669,10 +669,10 @@ diagnostics."
       (string-join (nreverse results) "\n\n"))))
 
 ;;; Read-before-write ledger
-;; Guards `Write'/`Edit' against clobbering a file the agent never read, or
-;; that changed on disk since it was last read.  The ledger maps a file's
-;; truename to a content hash, captured on `Read' and on successful writes, and
-;; lives in the per-request FSM info (exposed to these synchronous tools via the
+;; Guards `Write'/`Edit'/`Insert' against clobbering a file the agent never
+;; read, or that changed on disk since it was last read.  The ledger maps a
+;; file's truename to a content hash, captured on `Read' and on successful
+;; writes, and lives in the per-request FSM info (exposed to these tools via the
 ;; `gptel--current-tool-ledger' dynamic variable bound by gptel-core).  When no
 ;; ledger is bound (e.g. the tool is called outside a request) the guard is a
 ;; no-op, so direct/standalone use is unaffected.
@@ -891,6 +891,13 @@ LINE-NUMBER conventions:
   (when (file-directory-p path)
     (error "Error: Cannot insert into directory %s" path))
 
+  ;; Read-before-write / staleness guard, as for `Edit' and `Write'.  Insert
+  ;; is a write path too: without the check it can clobber a file the agent
+  ;; never read, and without the note below it would leave the ledger holding
+  ;; the pre-insert hash, so the next `Edit' on this file would be refused as
+  ;; "changed on disk" over a change the agent made itself.
+  (gptel-agent--ledger-check path)
+
   (with-temp-buffer
     (insert-file-contents path)
 
@@ -909,6 +916,7 @@ LINE-NUMBER conventions:
 
     ;; Write the modified content back to the file
     (write-region nil nil path)
+    (gptel-agent--ledger-note path)
 
     (format "Successfully inserted text at line %d in %s" line-number path)))
 
@@ -1464,6 +1472,13 @@ place."
                   (gptel-tool-args tool)))
     copy))
 
+(defun gptel-agent--agent-tool-spec-p (spec)
+  "Return non-nil if tool SPEC is, or names, the Agent tool.
+
+SPEC is either a `gptel-tool' struct (as found in `gptel-tools') or a tool
+name string (as found in a preset's :tools list)."
+  (equal "Agent" (if (gptel-tool-p spec) (gptel-tool-name spec) spec)))
+
 (defun gptel-agent--narrow-agent-tool (tools agent-name)
   "Return TOOLS with the Agent tool's subagent_type enum narrowed.
 
@@ -1471,15 +1486,23 @@ The enum is restricted to AGENT-NAME's `delegates-to' frontmatter list, so
 a read-only agent cannot reach write tools transitively by delegating to a
 write agent.  If AGENT-NAME declares no `delegates-to', the Agent tool is
 dropped entirely (no delegation permitted).  Agents without the Agent tool
-are unaffected."
+are unaffected.
+
+TOOLS is a list of `gptel-tool' structs or of tool specs accepted by
+`gptel-get-tool' — the former when narrowing the dynamic `gptel-tools' for
+a sub-agent dispatched by `gptel-agent--task', the latter when narrowing
+the :tools of the preset an agent is selected through at top level.  The
+Agent entry is always returned as a struct, since only a struct can carry
+the narrowed enum; other entries pass through untouched."
   (let ((delegates (plist-get (cdr (assoc agent-name gptel-agent--agents))
                               :delegates-to)))
     (delq nil
           (mapcar
            (lambda (tool)
-             (if (equal (gptel-tool-name tool) "Agent")
+             (if (gptel-agent--agent-tool-spec-p tool)
                  (and delegates
-                      (gptel-agent--copy-agent-tool tool (vconcat delegates)))
+                      (gptel-agent--copy-agent-tool
+                       (gptel-get-tool tool) (vconcat delegates)))
                tool))
            tools))))
 
@@ -1749,7 +1772,12 @@ a single response run in parallel.
 \"Read\" tool adds to its output are NOT part of the file - do not include \
 them in `old_str` or `new_str`.
 
-To purely add text at a given line, use \"Insert\" instead."
+To purely add text at a given line, use \"Insert\" instead.
+
+You must \"Read\" a file in this session before modifying it.  Editing a \
+file you have not read, or one that changed on disk since you read it, is \
+refused; \"Write\" and \"Insert\" enforce the same rule, so they are not a \
+way around it."
  :function #'gptel-agent--edit-files
  :args '(( :name "path"
            :description "Path of the single file to edit"
@@ -1778,7 +1806,11 @@ specific location with no changes to the surrounding context.
 
 `line_number` refers to the file's own line numbering (as shown by the \
 \"Read\" tool's line-number prefixes); do not include those prefixes in \
-`new_str`."
+`new_str`.
+
+You must \"Read\" a file in this session before modifying it.  Inserting \
+into a file you have not read, or one that changed on disk since you read \
+it, is refused."
  :function #'gptel-agent--insert-in-file
  :args '(( :name "path"
            :description "Path of file to edit."
@@ -1799,7 +1831,12 @@ specific location with no changes to the surrounding context.
  :name "Write"
  :description "Create a new file with the specified content.
 Overwrites an existing file, so use with care!
-Consider using the more granular tools \"Insert\" or \"Edit\" first."
+Consider using the more granular tools \"Insert\" or \"Edit\" first.
+
+If the file already exists you must \"Read\" it in this session before \
+writing.  Overwriting a file you have not read, or one that changed on disk \
+since you read it, is refused - this is not a way around \"Edit\"'s same \
+requirement."
  :function #'gptel-agent--write-file
  :args (list '( :name "path"
                 :type "string"

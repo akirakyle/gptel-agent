@@ -338,6 +338,42 @@ event loop (and any due timers) until the callback fires or MAX-SECS
       (should (equal (gptel-agent-tools-tests--slurp (expand-file-name "f.txt" dir))
                      "beta\n")))))
 
+(ert-deftest gptel-agent-tools-ledger-insert-unread-refused ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (should-error (gptel-agent--insert-in-file p -1 "bye\n"))
+      ;; Refused before the file was touched.
+      (should (equal (gptel-agent-tools-tests--slurp p) "hello\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-read-then-insert-ok ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (gptel-agent--read-file-lines p nil nil)
+      (gptel-agent--insert-in-file p -1 "bye\n")
+      (should (equal (gptel-agent-tools-tests--slurp p) "hello\nbye\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-edit-after-insert-ok ()
+  ;; An Insert must refresh the ledger entry: otherwise it leaves the
+  ;; pre-insert hash behind and the next Edit is refused as "changed on disk"
+  ;; over a change this agent made itself.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (gptel-agent--read-file-lines p nil nil)
+      (gptel-agent--insert-in-file p -1 "bye\n")
+      (gptel-agent--edit-files p "bye" "ciao")
+      (should (equal (gptel-agent-tools-tests--slurp p) "hello\nciao\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-insert-disabled-no-gating ()
+  ;; With no ledger bound, Insert is ungated like the other write tools.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger nil)
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (gptel-agent--insert-in-file p -1 "bye\n")
+      (should (equal (gptel-agent-tools-tests--slurp p) "hello\nbye\n")))))
+
 (ert-deftest gptel-agent-tools-ledger-disabled-no-gating ()
   ;; With no ledger bound (direct/standalone use) the guard is inert.
   (gptel-agent-tools-tests--in-temp-dir
@@ -388,6 +424,36 @@ event loop (and any due timers) until the callback fires or MAX-SECS
          (agent (gptel-agent-tools-tests--agent-tool ["researcher"]))
          (narrowed (gptel-agent--narrow-agent-tool (list agent) "locked")))
     (should-not (cl-find "Agent" narrowed :key #'gptel-tool-name :test #'equal))))
+
+;; The top-level-preset path (an agent selected directly, rather than
+;; dispatched by `gptel-agent--task') narrows a preset :tools list, which holds
+;; tool NAMES rather than structs.  Without this, picking the read-only
+;; `gptel-plan' as a preset hands it the *global* subagent_type enum, and it can
+;; delegate to `executor' to reach write tools.
+
+(ert-deftest gptel-agent-tools-narrow-agent-enum-by-name ()
+  (let* ((gptel--known-tools nil)       ;keep the throwaway tool out of the registry
+         (gptel-agent--agents '(("planner" :delegates-to ("researcher"))))
+         (agent (gptel-agent-tools-tests--agent-tool ["researcher" "executor"]))
+         (narrowed (gptel-agent--narrow-agent-tool '("Agent" "Read") "planner"))
+         (narrowed-agent (car narrowed)))
+    ;; The Agent name resolved to a narrowed struct; other names pass through
+    ;; untouched, for `gptel--apply-preset' to resolve as usual.
+    (should (equal (cdr narrowed) '("Read")))
+    (should (gptel-tool-p narrowed-agent))
+    (should (equal (gptel-tool-name narrowed-agent) "Agent"))
+    (should (equal (plist-get (car (gptel-tool-args narrowed-agent)) :enum)
+                   ["researcher"]))
+    ;; The registered tool's enum was not mutated.
+    (should (equal (plist-get (car (gptel-tool-args agent)) :enum)
+                   ["researcher" "executor"]))))
+
+(ert-deftest gptel-agent-tools-narrow-agent-by-name-no-delegates-drops-tool ()
+  (let ((gptel--known-tools nil)
+        (gptel-agent--agents '(("locked" :delegates-to nil))))
+    (gptel-agent-tools-tests--agent-tool ["researcher"])
+    (should (equal (gptel-agent--narrow-agent-tool '("Agent" "Read") "locked")
+                   '("Read")))))
 
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here
