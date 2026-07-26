@@ -291,6 +291,30 @@ event loop (and any due timers) until the callback fires or MAX-SECS
       (let ((out (gptel-agent--grep "target-fn" dir "*.el")))
         (should (string-match-p "target-fn" out))))))
 
+(ert-deftest gptel-agent-tools-grep-no-match-is-not-an-error ()
+  ;; grep/rg/git-grep all exit 1 for "no lines selected".  That is an empty
+  ;; result, not a failure: reporting it as an error made the model retry
+  ;; searches that had in fact succeeded.  Guard style per the note above.
+  (when (or (executable-find "rg") (executable-find "grep")
+            (executable-find "git"))
+    (gptel-agent-tools-tests--in-temp-dir
+      (gptel-agent-tools-tests--write "code.el" "(defun target-fn () 1)\n")
+      (let ((out (gptel-agent--grep "no-such-symbol-anywhere" dir "*.el")))
+        (should (string-match-p "No matches found" out))
+        (should-not (string-match-p "Error" out))))))
+
+(ert-deftest gptel-agent-tools-grep-real-failure-still-errors ()
+  ;; The other half of the cond: exit >= 2 is a genuine failure and must
+  ;; keep reporting as one.  An unterminated bracket expression is a
+  ;; syntax error for every backend.
+  (when (or (executable-find "rg") (executable-find "grep")
+            (executable-find "git"))
+    (gptel-agent-tools-tests--in-temp-dir
+      (gptel-agent-tools-tests--write "code.el" "(defun target-fn () 1)\n")
+      (let ((out (gptel-agent--grep "[" dir "*.el")))
+        (should (string-match-p "Error" out))
+        (should-not (string-match-p "No matches found" out))))))
+
 ;;;; Issue #5 — read-before-write ledger
 
 (ert-deftest gptel-agent-tools-ledger-edit-unread-refused ()

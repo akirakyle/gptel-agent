@@ -35,7 +35,7 @@
 ;; - "Grep"      : Grep for text in file(s).
 ;; - "Read" : Read a specific line range from a file.
 ;; - "Insert"  : Insert text at a specific line number in a file.
-;; - "Edit"      : Replace text in file(s) using string match or unified diff.
+;; - "Edit"      : Replace text in a file by exact string match.
 ;; - "Write"      : Create a new file with content.
 
 ;;; Code:
@@ -1156,7 +1156,11 @@ CONTEXT-LINES specifies the number of lines of context to show
 
 Returns a string containing matches grouped by file, with line numbers
 and optional context.  Results are limited to 1000 or fewer matches per
-file.  Results are sorted by modification time."
+file.  Results are sorted by modification time.
+
+A search that matches nothing returns a \"No matches found\" message:
+the searchers exit 1 in that case, which reports an empty result, not a
+failure.  Only exit codes of 2 or more are reported as errors."
   (unless (file-readable-p path)
     (error "Error: File or directory %s is not readable" path))
   (let* ((full-path (expand-file-name (substitute-in-file-name path)))
@@ -1211,9 +1215,19 @@ this tool cannot be used")))))
                                 "--line-number" "--regexp" regex
                                 (file-local-name full-path))))))
              (exit-code (apply #'process-file grepper nil '(t t) nil args)))
-        (when (/= exit-code 0)
-          (goto-char (point-min))
-          (insert (format "Error: search failed with exit-code %d.  Tool output:\n\n" exit-code)))
+        (goto-char (point-min))
+        (cond
+         ;; grep, ripgrep and git-grep all exit 1 for "no lines selected":
+         ;; a successful search with an empty result, not a failure.
+         ;; Reporting it as an error invites the model to retry the search
+         ;; or to report the tool as broken, when the useful answer is that
+         ;; nothing matched.  Genuine failures are exit >= 2.
+         ((= exit-code 1)
+          (insert (format "No matches found for %s in %s%s\n" regex path
+                          (if glob (format " (glob %s)" glob) ""))))
+         ((/= exit-code 0)
+          (insert (format "Error: search failed with exit-code %d.  Tool output:\n\n"
+                          exit-code))))
         (gptel-agent--truncate-buffer "grep")
         (buffer-string)))))
 
@@ -1928,6 +1942,8 @@ Files over %d KB in size can only be read by specifying a line range."
 Use this tool to find relevant parts of files to read.
 
 Returns a list of matches prefixed by the line number, and grouped by file.  Can search an individual file (if providing a file path) or a directory.  Consider using this tool to find the right line range for the \"Read\" tool.
+
+If nothing matches, the result is a \"No matches found\" message.  That is a successful search reporting an empty result -- do not retry it as if the tool had failed.
 
 When searching directories, optionally restrict the types of files in the search with a `glob`.  Can request context lines around each match using the `context_lines` parameters."
  :function #'gptel-agent--grep
