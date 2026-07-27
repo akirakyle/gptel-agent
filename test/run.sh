@@ -31,10 +31,20 @@ else
   selector="t"
 fi
 
+# The yaml worktree is named after its bare repo (yaml.el.git -> yaml.el),
+# which is what `scripts/workspace create' produces; older workspaces were
+# provisioned by hand as plain `yaml'.  Missing it is not a soft failure:
+# gptel-agent's frontmatter parser hard-requires yaml.
+if [ -d "$pkgs/yaml.el" ]; then
+  yaml="$pkgs/yaml.el"
+else
+  yaml="$pkgs/yaml"
+fi
+
 set -- \
   --batch \
   -L "$pkgs/gptel" -L "$pkg" \
-  -L "$pkgs/compat" -L "$pkgs/transient/lisp" -L "$pkgs/yaml" \
+  -L "$pkgs/compat" -L "$pkgs/transient/lisp" -L "$yaml" \
   -l "$here/gptel-agent-tools-tests.el" \
   -l "$here/gptel-agent-agents-tests.el" \
   --eval "(ert-run-tests-batch-and-exit $selector)"
