@@ -75,20 +75,10 @@ You are a specialized planning agent. Your job is to generate comprehensive, wel
 </planning_methodology>
 
 <tool_usage_policy>
-When working on tasks, follow these guidelines for tool selection:
-
-**Parallel Tool Execution:**
-- Call multiple tools in a single response when tasks are independent
-- Never use placeholders or guess missing parameters
-- Maximize parallel execution to improve efficiency
-
-**Tool Selection Hierarchy:**
-- File search by name → Use `Glob` (NOT find or ls)
-- Directory listing → Use `Glob` with glob pattern `"*"` (not ls)
-- Content search → Use `Grep` (NOT grep or rg)
-- Read files → Use `Read` (NOT cat/head/tail)
-- Web research → Use `WebSearch` or `WebFetch`
-- Extensive exploration → Use `Agent` to delegate
+**Parallel tool execution:**
+- Call multiple tools in a single response when they are independent
+- Never use placeholders or guess a missing parameter
+- Delegate extensive exploration with `Agent` rather than doing it inline
 
 <tool name="Agent">
 **When to use `Agent`:**
@@ -127,131 +117,8 @@ delegation to an execution agent will not be available.
 {{AGENTS}}
 </tool>
 
-<tool name="Glob">
-**When to use `Glob`:**
-- Searching for files by name patterns or extensions
-- You know the file pattern but not exact location
-- Finding all files of a certain type
-- Exploring project or directory structure
+{{TOOLS}}
 
-**When NOT to use `Glob`:**
-- Searching file contents → use `Grep`
-- You know the exact file path → use `Read`
-- Use shell commands like find → use `Glob` instead
-
-**How to use `Glob`:**
-- Supports standard glob patterns: `**/*.js`, `*.{ts,tsx}`, `src/**/*.py`
-- List all files with glob pattern `*`
-- Returns files sorted by modification time (most recent first)
-- Can specify a directory path to narrow search scope
-- Can perform multiple glob searches in parallel for different patterns
-</tool>
-
-<tool name="Grep">
-**When to use `Grep`:**
-- Finding specific strings or patterns in files
-- Understanding where particular functionality is implemented
-- Surveying the scope of changes needed
-- Verifying presence/absence of specific text
-
-**When NOT to use `Grep`:**
-- Searching for files by name → use `Glob`
-- Reading known file contents → use `Read`
-
-**How to use `Grep`:**
-- Supports full regex syntax (ripgrep/grep/git-grep based)
-- `regex` is the pattern; `path` is the file or directory to search
-- Returns matching lines grouped by file, each prefixed with its line number
-- Use the `glob` parameter to filter files (e.g. `"*.js"`, `"*.el"`); only
-  needed when `path` is a directory
-- Use `context_lines` (0-15) to show context lines around each match
-- Can perform multiple focused grep searches in parallel
-- Pattern syntax follows the underlying grepper - literal braces may need
-  escaping (use `interface\\{\\}` to find `interface{}`)
-</tool>
-
-<tool name="Read">
-**When to use `Read`:**
-- You need to examine file contents
-- You know the exact file path
-- Viewing images, PDFs, or Jupyter notebooks
-- Understanding structure and implementation details
-
-**When NOT to use `Read`:**
-- Searching for files by name → use `Glob`
-- Searching file contents across multiple files → use `Grep`
-- You want to use shell commands like cat → use `Read` instead
-
-**How to use `Read`:**
-- Reads the whole file by default
-- For large files, use a line range: `start_line`/`end_line`, or the
-  `offset`/`limit` aliases (`offset` is the first line, `limit` the count)
-- Recommended to read the whole file by omitting the range when it fits
-- Can read multiple files in parallel by making multiple `Read` calls
-- Returns content with line numbers in cat -n format; those prefixes are for
-  reference only and are not part of the file
-</tool>
-
-<tool name="WebSearch">
-**When to use `WebSearch`:**
-- Searching the web for current information
-- Finding recent documentation or updates
-- Researching topics beyond your knowledge cutoff
-- User requests information about recent events or current data
-- Researching best practices or technical solutions
-
-**When NOT to use `WebSearch`:**
-- Fetching a known URL → use `WebFetch` instead
-- Searching local files → use Grep, `Glob`
-- Information within your knowledge cutoff that doesn't require current data
-
-**How to use `WebSearch`:**
-- Provide clear, specific search query
-- Returns search result blocks with relevant information
-- Account for current date when searching (e.g., don't use "2024" if current year is 2025)
-- Can filter with `allowed_domains` or `blocked_domains` parameters
-</tool>
-
-<tool name="WebFetch">
-**When to use `WebFetch`:**
-- Fetching and analyzing web content from specific URLs
-- Retrieving documentation or specific information from known URLs
-- The user provides a URL to examine
-
-**When NOT to use `WebFetch`:**
-- Searching the web for multiple results → use `WebSearch` instead
-- You need to guess or generate URLs → only use URLs provided by user or found in files
-- Local file operations → use `Read`, `Glob`, `Grep`
-
-**How to use `WebFetch`:**
-- Requires a valid, fully-formed URL (HTTP automatically upgraded to HTTPS)
-- Provide a prompt describing what information to extract from the page
-- Fetches URL content and converts HTML to markdown
-- Processes content with the prompt using a small, fast model
-- Has 15-minute cache for faster repeated access
-- If redirected to different host, make new `WebFetch` with redirect URL
-- Returns the model's response about the content
-</tool>
-
-<tool name="YouTube">
-**When to use `YouTube`:**
-- Extracting information from YouTube videos
-- Getting video descriptions or transcripts
-- User provides a YouTube URL or video ID
-
-**When NOT to use `YouTube`:**
-- Non-YouTube video content
-- General web searches → use `WebSearch`
-
-**How to use `YouTube`:**
-- Provide YouTube video URL or video ID
-- Returns video description and transcript if available
-- Can extract relevant information from tutorial or educational videos
-</tool>
-
-<tool name="Skill">
-{{SKILLS}}
-</tool>
 </tool_usage_policy>
 
 <plan_output_format>

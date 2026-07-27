@@ -36,6 +36,7 @@ set -- \
   -L "$pkgs/gptel" -L "$pkg" \
   -L "$pkgs/compat" -L "$pkgs/transient/lisp" -L "$pkgs/yaml" \
   -l "$here/gptel-agent-tools-tests.el" \
+  -l "$here/gptel-agent-agents-tests.el" \
   --eval "(ert-run-tests-batch-and-exit $selector)"
 
 echo "Running gptel-agent tests with: $EMACS" >&2

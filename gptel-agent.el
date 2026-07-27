@@ -90,6 +90,34 @@ for gptel sub-agent definitions by `gptel-agent'."
   :type '(repeat directory)
   :group 'gptel-agent)
 
+(defcustom gptel-agent-tool-doc-dirs
+  (list (expand-file-name
+         "./tool-docs/" (file-name-directory
+                         (or load-file-name (buffer-file-name)))))
+  "Directories of shared per-tool documentation fragments.
+
+Each file is named for the tool it documents (\"Read.md\" documents the
+\"Read\" tool) and holds the body of that tool's `<tool>' block, with no
+frontmatter.  `gptel-agent-update' assembles the fragments for the tools
+an agent actually declares in its `tools:' frontmatter and substitutes
+them for {{TOOLS}} in the agent's body.
+
+One fragment per tool serves every agent, which is what keeps the prose
+from drifting away from the tool's real schema: previously each agent
+body carried its own copy, and they disagreed with each other and with
+`:args' -- documenting parameters that did not exist and a tool
+ (\"Search\") that was never registered.
+
+Not every tool needs a fragment.  A tool with none is simply left out of
+{{TOOLS}}, so a user's own tools do not break agent loading.  The `Agent'
+tool is deliberately unlisted: who an agent may delegate to is part of
+that agent's identity, so its block stays in the agent's own body.
+
+Later directories take precedence, so a user directory listed after the
+default can replace a fragment shipped with gptel-agent."
+  :type '(repeat directory)
+  :group 'gptel-agent)
+
 (defcustom gptel-agent-skill-dirs '("~/.claude/skills/"
                                     ".claude/skills/"
                                     "~/.agents/skills" ;; codex
@@ -157,6 +185,13 @@ Can be a string or a function that returns a string."
   "Known gptel agents.
 
 Alist mapping agent names to a plist of agent properties.")
+
+(defvar gptel-agent--tool-docs nil
+  "Shared per-tool documentation fragments.
+
+Alist mapping a tool name to the body of its `<tool>' block, loaded from
+`gptel-agent-tool-doc-dirs' and substituted into agent bodies as
+{{TOOLS}}.")
 
 (defvar gptel-agent--skills nil
   "Known skills alist.
@@ -264,6 +299,68 @@ AGENT-SKILLS is a alist of skill names and associated plist as value
                      agent-skills "\n")
           "\n</available_skills>"))
 
+(defun gptel-agent--update-tool-docs ()
+  "Reload shared tool documentation from `gptel-agent-tool-doc-dirs'.
+
+Sets and returns `gptel-agent--tool-docs'.  Directories are read in
+order, so a fragment in a later directory replaces an earlier one of the
+same name.  \"README.md\" is skipped so a directory can document itself
+without registering a fragment for a tool named README."
+  (setq gptel-agent--tool-docs nil)
+  (dolist (dir gptel-agent-tool-doc-dirs gptel-agent--tool-docs)
+    (when (file-directory-p dir)
+      (dolist (doc-file (directory-files dir 'full "\\.md\\'"))
+        (when (and (file-regular-p doc-file)
+                   (not (equal "README" (file-name-base doc-file))))
+          (setf (alist-get (file-name-base doc-file) gptel-agent--tool-docs
+                           nil nil #'equal)
+                (with-temp-buffer
+                  (insert-file-contents doc-file)
+                  (string-trim (buffer-string)))))))))
+
+(defun gptel-agent--tool-spec-names (spec)
+  "Return the list of tool names SPEC refers to.
+
+SPEC is one entry of an agent's `tools:' frontmatter.  `gptel-get-tool'
+accepts three shapes and so does this: a tool name, a category name
+ (which stands for every tool in that category, as `introspector' uses),
+or an already-resolved `gptel-tool' struct.  A spec that matches no
+registered tool yields nil rather than signalling, so one bad entry
+cannot stop the agents from loading."
+  (let ((resolved (ignore-errors (gptel-get-tool spec))))
+    (cond ((gptel-tool-p resolved) (list (gptel-tool-name resolved)))
+          ((listp resolved)
+           (delq nil (mapcar (lambda (tool)
+                               (and (gptel-tool-p tool)
+                                    (gptel-tool-name tool)))
+                             resolved))))))
+
+(defun gptel-agent--tools-system-message (tools)
+  "Return the `<tool>' documentation blocks for TOOLS.
+
+TOOLS is an agent's `tools:' frontmatter list.  Each entry is resolved to
+tool names and rendered from the shared fragment in
+`gptel-agent--tool-docs', preserving the order the agent declared and
+dropping duplicates a category may introduce.
+
+Meant to be used as a template (see `gptel-agent-read-file').
+
+Because the blocks are generated from the agent's own tool list, an agent
+cannot document a tool it was not granted, nor silently omit one it was.
+Tools with no fragment are skipped; `gptel-agent-tool-doc-dirs' explains
+why that is deliberate."
+  (mapconcat
+   #'identity
+   (delq nil
+         (mapcar
+          (lambda (name)
+            (when-let* ((doc (alist-get name gptel-agent--tool-docs
+                                        nil nil #'equal)))
+              (format "<tool name=\"%s\">\n%s\n</tool>" name doc)))
+          (delete-dups
+           (apply #'append (mapcar #'gptel-agent--tool-spec-names tools)))))
+   "\n\n"))
+
 (defun gptel-agent--plist-without (plist &rest keys)
   "Return a copy of PLIST omitting KEYS and their values.
 
@@ -298,6 +395,8 @@ for the path where the user picks the agent directly."
   (let ((agent-files (gptel-agent--update-agents))
         ;; Load skills to be included in the system message
         (skills-str (gptel-agent--skills-system-message (gptel-agent--update-skills))))
+    ;; Load the shared per-tool documentation {{TOOLS}} is assembled from.
+    (gptel-agent--update-tool-docs)
     ;; reload agents with template expansion
     (dolist (agent-entry gptel-agent--agents)
       (let* ((name (car agent-entry))
@@ -312,8 +411,16 @@ for the path where the user picks the agent directly."
                                        (car entry) (plist-get (cdr entry) :description))
                        into agent-list
                        finally return (apply #'concat agent-list)))
-             ;; Create templates alist
+             ;; Tool docs for exactly the tools this agent declares
+             (tools-str (gptel-agent--tools-system-message
+                         (plist-get (cdr agent-entry) :tools)))
+             ;; Create templates alist.  TOOLS must come first: the
+             ;; fragments it inserts contain {{SKILLS}} (and could contain
+             ;; {{AGENTS}}), and `gptel-agent--expand-templates' makes one
+             ;; pass per entry in order, so a later pass is what resolves
+             ;; the placeholders an earlier one brought in.
              (templates (list
+                         (cons "TOOLS" tools-str)
                          (cons "AGENTS" agents-list-str)
                          (cons "SKILLS" skills-str))))
         (when agent-file                ; Parse the agent file with templates
