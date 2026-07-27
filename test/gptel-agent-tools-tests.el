@@ -426,6 +426,52 @@ event loop (and any due timers) until the callback fires or MAX-SECS
     ;; Original untouched:
     (should (equal (plist-get (car (gptel-tool-args orig)) :enum) ["a" "b" "c"]))))
 
+;; A narrowed :enum only *steers* the model -- nothing rejects a subagent_type
+;; it invents, and `gptel-agent--task' would dispatch it, which is the escape
+;; hatch the narrowing exists to close.  The guard makes the enum binding.
+
+(ert-deftest gptel-agent-tools-agent-guard-allows-in-enum ()
+  (let (ran replied)
+    (funcall (gptel-agent--agent-tool-guard
+              (lambda (_cb type _d _p) (setq ran type))
+              ["researcher" "introspector"])
+             (lambda (r) (setq replied r)) "researcher" "desc" "prompt")
+    (should (equal ran "researcher"))
+    (should-not replied)))
+
+(ert-deftest gptel-agent-tools-agent-guard-refuses-out-of-enum ()
+  (let (ran replied)
+    (funcall (gptel-agent--agent-tool-guard
+              (lambda (_cb type _d _p) (setq ran type))
+              ["researcher" "introspector"])
+             (lambda (r) (setq replied r)) "executor" "desc" "prompt")
+    ;; Refused before dispatch, and reported back so the model can retry.
+    (should-not ran)
+    (should (string-match-p "not permitted" replied))
+    (should (string-match-p "researcher, introspector" replied))))
+
+(ert-deftest gptel-agent-tools-copy-agent-tool-enforces-enum ()
+  ;; The guard must be installed BY the narrowing, on the per-request copy --
+  ;; that copy is the struct `gptel--handle-tool-use' resolves from the
+  ;; request's :tools, so the permission set travels with the request.
+  (let* ((gptel--known-tools nil)
+         (ran nil) (replied nil)
+         (orig (gptel-agent-tools-tests--agent-tool ["a" "b" "c"])))
+    (setf (gptel-tool-function orig) (lambda (_cb type _d _p) (setq ran type)))
+    (let ((copy (gptel-agent--copy-agent-tool orig ["a"])))
+      (funcall (gptel-tool-function copy) (lambda (r) (setq replied r)) "a" "d" "p")
+      (should (equal ran "a"))
+      (should-not replied)
+      (setq ran nil)
+      (funcall (gptel-tool-function copy) (lambda (r) (setq replied r)) "c" "d" "p")
+      (should-not ran)
+      (should (string-match-p "not permitted" replied)))
+    ;; The shared global tool keeps its unguarded function: an agent selected
+    ;; with no delegation restriction must still be able to reach any agent.
+    (setq ran nil)
+    (funcall (gptel-tool-function orig) #'ignore "c" "d" "p")
+    (should (equal ran "c"))))
+
 (ert-deftest gptel-agent-tools-narrow-agent-enum ()
   (let* ((gptel-agent--agents '(("planner" :delegates-to ("researcher" "introspector"))))
          (agent (gptel-agent-tools-tests--agent-tool ["researcher" "introspector" "executor"]))

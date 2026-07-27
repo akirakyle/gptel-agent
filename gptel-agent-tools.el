@@ -49,6 +49,7 @@
 
 (declare-function org-escape-code-in-region "org-src")
 (declare-function gptel-agent-read-file "gptel-agent")
+(declare-function gptel-agent--plist-without "gptel-agent")
 
 (defvar url-http-end-of-headers)
 (defvar gptel-agent--agents)
@@ -1470,13 +1471,39 @@ ARG-VALUES is a list: (type description prompt)"
        (concat msg (propertize "Waiting..." 'face 'warning) "\n"
                gptel-agent--hrule)))))
 
+(defun gptel-agent--agent-tool-guard (fn enum)
+  "Wrap Agent-tool function FN so it refuses subagent types outside ENUM.
+
+A narrowed :enum is only a schema hint: nothing rejects a `subagent_type'
+the model invents, and `gptel-agent--task' would then dispatch an agent the
+caller is not permitted to reach -- exactly the escape hatch the narrowing
+exists to close.  Enforce it rather than advertise it.
+
+The guard rides on the per-request tool copy the model was actually given,
+which is the struct `gptel--handle-tool-use' resolves out of the request's
+`:tools' when the call comes back.  That keeps the permission set attached
+to the request it belongs to, with no global state to get out of step when
+sub-agents run concurrently.
+
+FN is called with the Agent tool's async signature; a refusal reports back
+through the callback so the model can retry with a permitted agent."
+  (let ((allowed (append enum nil)))
+    (lambda (main-cb agent-type description prompt)
+      (if (member agent-type allowed)
+          (funcall fn main-cb agent-type description prompt)
+        (funcall main-cb
+                 (format "Error: not permitted to delegate to subagent_type %S here.  \
+Allowed values: %s"
+                         agent-type (mapconcat #'identity allowed ", ")))))))
+
 (defun gptel-agent--copy-agent-tool (tool enum)
   "Return a copy of the Agent TOOL with its subagent_type :enum set to ENUM.
 
 `gptel--copy-tool' is a shallow struct copier, so the :args plist holding
 the subagent_type :enum is deep-copied here; otherwise narrowing would
 mutate the shared global Agent tool that `gptel-agent-update' sets in
-place."
+place.  The copy's function is wrapped to enforce ENUM -- see
+`gptel-agent--agent-tool-guard'."
   (let ((copy (gptel--copy-tool tool)))
     (setf (gptel-tool-args copy)
           (mapcar (lambda (arg)
@@ -1484,6 +1511,8 @@ place."
                         (plist-put (copy-sequence arg) :enum enum)
                       arg))
                   (gptel-tool-args tool)))
+    (setf (gptel-tool-function copy)
+          (gptel-agent--agent-tool-guard (gptel-tool-function tool) enum))
     copy))
 
 (defun gptel-agent--agent-tool-spec-p (spec)
@@ -1536,7 +1565,14 @@ PROMPT is the detailed prompt instructing the agent on what is required."
                     (cl-etypecase gptel-agent-preset
                       (symbol (gptel-get-preset gptel-agent-preset))
                       (plist gptel-agent-preset))))
-              (cdr (assoc agent-type gptel-agent--agents)))
+              ;; `:delegates-to' is gptel-agent's own key, consumed by the
+              ;; narrowing below; `gptel-with-preset' warns (twice -- once
+              ;; walking the plist for symbols, once applying it) about any key
+              ;; it does not recognize.  `--plist-without' also returns a fresh
+              ;; copy, so the assembled spec does not share list structure with
+              ;; the live `gptel-agent--agents' entry.
+              (gptel-agent--plist-without
+               (cdr (assoc agent-type gptel-agent--agents)) :delegates-to))
     ;; Narrow the Agent tool's subagent_type enum to this agent's
     ;; `delegates-to', so delegation can't be used as an escape hatch to
     ;; tools the agent itself isn't allowed.
