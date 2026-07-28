@@ -91,6 +91,50 @@ Default: 120 seconds."
   :type 'integer
   :group 'gptel-agent)
 
+(defcustom gptel-agent-execution-context-function nil
+  "Function returning the directory agent tool calls should run in.
+
+When nil (the default), tools run wherever the chat buffer lives and
+this feature is inert.
+
+When set, it is called with no arguments in the chat buffer each time an
+agent tool call is dispatched, and should return a directory -- possibly
+a TRAMP remote directory -- or nil.  A returned directory is bound as
+`default-directory' around the tool call, so the tool's file operations
+and processes run there: with a TRAMP container method (docker, podman
+or similar) this confines every tool call to the container while the
+chat session itself stays where it is.  Returning nil leaves that call
+unconfined.
+
+The function is consulted per call rather than once per session, so it
+can key the context off the chat buffer's location -- for example,
+mapping the buffer's project directory to the container serving that
+project.
+
+Tools named in `gptel-agent-execution-context-exempt-tools' always run
+unconfined.  Note the boundary this draws: relative paths and processes
+follow `default-directory' into the context, but a tool handed an
+absolute local path still acts on it directly."
+  :type '(choice (const :tag "No confinement" nil) function)
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-execution-context-exempt-tools
+  '("Agent" "Eval" "Diagnostics" "TodoWrite" "Skill")
+  "Tools that always run outside any execution context.
+
+These are the tools whose subject is the Emacs session or the agent
+harness itself rather than the working tree: delegation (\"Agent\" --
+the sub-agent's request must start on the host; the sub-agent's own
+tools are confined individually), Elisp evaluation and diagnostics in
+the running session (\"Eval\", \"Diagnostics\"), and session
+bookkeeping (\"TodoWrite\", \"Skill\").  Binding `default-directory'
+to a remote context around these confines nothing and can misdirect
+host-side work.
+
+See `gptel-agent-execution-context-function'."
+  :type '(repeat string)
+  :group 'gptel-agent)
+
 (defcustom gptel-agent-preset nil
   "gptel preset to apply when calling sub-agents.
 
@@ -267,7 +311,11 @@ ARG-VALUES is the list of arguments for the tool call."
         (from (point)) (inner-from))
     (insert
      "(" (propertize "Bash" 'font-lock-face 'font-lock-keyword-face)
-     " in " (propertize (abbreviate-file-name default-directory)
+     ;; Show where the command will actually run: under an execution
+     ;; context this is the confined (remote) directory, not the chat
+     ;; buffer's own -- the confirmation must not claim the host when
+     ;; the call is bound for a container.
+     " in " (propertize (abbreviate-file-name (gptel-agent--execution-context))
                         'font-lock-face 'font-lock-string-face)
      ")\n")
     (setq inner-from (point))
@@ -717,6 +765,71 @@ context.  Use the Read tool on it first so you edit its current contents" path))
        ((not (equal recorded (gptel-agent--file-content-hash path)))
         (error "Error: Refusing to modify %s: it changed on disk since you last \
 read it.  Read it again before editing" path))))))
+
+;;; Execution context (tool-call confinement)
+;; When `gptel-agent-execution-context-function' is set, every confinable
+;; tool call runs with `default-directory' bound to the directory it returns
+;; -- typically a TRAMP remote path into a container, which makes the
+;; container the boundary for the agent's file operations and processes.
+;; The binding rides a wrapper installed on the per-request tool COPY (the
+;; struct `gptel--handle-tool-use' resolves from the request's :tools), not
+;; on a dynamic variable: sub-agent tool calls run async, after any binding
+;; around their dispatch has unwound, and the copy is the only thing that
+;; travels with the request.  Same pattern as `gptel-agent--agent-tool-guard'.
+
+(defun gptel-agent--execution-context ()
+  "Return the directory the current tool call should run in.
+
+Consults `gptel-agent-execution-context-function' in the current (chat)
+buffer; falls back to `default-directory' when it is unset or declines."
+  (or (and gptel-agent-execution-context-function
+           (funcall gptel-agent-execution-context-function))
+      default-directory))
+
+(defun gptel-agent--contextualize-tool (tool)
+  "Return TOOL, or a copy of it that runs in the execution context.
+
+The copy's function binds `default-directory' to the value of
+`gptel-agent--execution-context' and then calls TOOL's real function.
+The context function is consulted per call, in the chat buffer the call
+dispatches from, so wrapped copies can be registered in a preset ahead
+of time: with no context function configured the wrapper is inert, and
+setting one later takes effect without re-registration.  Exempt tools
+ (see `gptel-agent-execution-context-exempt-tools') are returned
+unchanged.  Works for sync and async tools alike -- an async tool's
+callback is just its first argument, and anything the tool starts
+ (processes, buffers) captures the bound `default-directory' at
+initiation."
+  (if (member (gptel-tool-name tool)
+              gptel-agent-execution-context-exempt-tools)
+      tool
+    (let ((copy (gptel--copy-tool tool))
+          (fn (gptel-tool-function tool)))
+      (setf (gptel-tool-function copy)
+            (lambda (&rest args)
+              (let ((default-directory (gptel-agent--execution-context)))
+                (apply fn args))))
+      copy)))
+
+(defun gptel-agent--contextualize-tools (tools)
+  "Return TOOLS with each confinable tool wrapped to run in the execution context.
+
+TOOLS is a list of `gptel-tool' structs or of tool specs accepted by
+`gptel-get-tool' -- structs when wrapping the dynamic `gptel-tools' for
+a sub-agent dispatched by `gptel-agent--task', name specs when wrapping
+the :tools of a registered agent preset.  A spec that resolves to a
+category is wrapped tool by tool.  A spec that does not resolve (a user
+tool not yet defined at registration time) passes through untouched for
+`gptel--apply-preset' to resolve -- such a tool runs unconfined."
+  (mapcar
+   (lambda (spec)
+     (let ((resolved (if (gptel-tool-p spec) spec
+                       (ignore-errors (gptel-get-tool spec)))))
+       (cond
+        ((gptel-tool-p resolved) (gptel-agent--contextualize-tool resolved))
+        ((consp resolved) (mapcar #'gptel-agent--contextualize-tool resolved))
+        (t spec))))
+   tools))
 
 ;;; Filesystem tools
 ;;;; Make directories
@@ -1575,8 +1688,12 @@ PROMPT is the detailed prompt instructing the agent on what is required."
                (cdr (assoc agent-type gptel-agent--agents)) :delegates-to))
     ;; Narrow the Agent tool's subagent_type enum to this agent's
     ;; `delegates-to', so delegation can't be used as an escape hatch to
-    ;; tools the agent itself isn't allowed.
-    (let* ((gptel-tools (gptel-agent--narrow-agent-tool gptel-tools agent-type))
+    ;; tools the agent itself isn't allowed.  Then wrap the sub-agent's
+    ;; tools for the execution context: `gptel-with-preset' above reset
+    ;; `gptel-tools' to fresh registry structs, so the parent's own
+    ;; context wrappers do not carry over.
+    (let* ((gptel-tools (gptel-agent--contextualize-tools
+                         (gptel-agent--narrow-agent-tool gptel-tools agent-type)))
            (info (gptel-fsm-info gptel--fsm-last))
            (where (or (plist-get info :tracking-marker)
                       (plist-get info :position)))

@@ -525,5 +525,133 @@ event loop (and any due timers) until the callback fires or MAX-SECS
     (should (equal (gptel-agent--narrow-agent-tool '("Agent" "Read") "locked")
                    '("Read")))))
 
+;;;; Execution context (tool-call confinement)
+
+;; The context wrapper rides the per-request tool copy (the struct
+;; `gptel--handle-tool-use' resolves from the request's :tools) and resolves
+;; `gptel-agent-execution-context-function' at CALL time, in the chat buffer
+;; the call dispatches from.  Those two properties are what these tests pin
+;; down: a wrapped copy registered while the feature is unconfigured must be
+;; inert, and configuring the feature later must reach calls through the
+;; already-registered copy.
+
+(ert-deftest gptel-agent-tools-context-binds-default-directory ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (seen nil)
+           (ctx (file-name-as-directory (expand-file-name "ctx" dir)))
+           (tool (gptel-make-tool :name "CtxProbe" :description "p" :args nil
+                                  :function (lambda () (setq seen default-directory))))
+           (gptel-agent-execution-context-function (lambda () ctx))
+           (copy (gptel-agent--contextualize-tool tool)))
+      (funcall (gptel-tool-function copy))
+      (should (equal seen ctx))
+      ;; The binding is scoped to the call; the ambient value is untouched.
+      (should (equal default-directory dir))
+      ;; The shared tool keeps its unwrapped function.
+      (should-not (eq (gptel-tool-function copy) (gptel-tool-function tool))))))
+
+(ert-deftest gptel-agent-tools-context-resolved-lazily ()
+  ;; The copy is made while no context function is configured -- which is
+  ;; the state at preset REGISTRATION -- and the function is set afterward.
+  ;; Confinement must reach calls through the existing copy; that lazy
+  ;; resolution is what makes wrapping at registration time correct.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (seen nil)
+           (ctx (file-name-as-directory (expand-file-name "ctx" dir)))
+           (tool (gptel-make-tool :name "CtxProbe" :description "p" :args nil
+                                  :function (lambda () (setq seen default-directory))))
+           (copy (let ((gptel-agent-execution-context-function nil))
+                   (gptel-agent--contextualize-tool tool))))
+      ;; Unconfigured: inert, the tool sees the ambient directory.
+      (let ((gptel-agent-execution-context-function nil))
+        (funcall (gptel-tool-function copy)))
+      (should (equal seen dir))
+      ;; Configured later: same copy, now confined.
+      (let ((gptel-agent-execution-context-function (lambda () ctx)))
+        (funcall (gptel-tool-function copy)))
+      (should (equal seen ctx)))))
+
+(ert-deftest gptel-agent-tools-context-decline-leaves-unconfined ()
+  ;; A context function returning nil declines that call.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (seen nil)
+           (tool (gptel-make-tool :name "CtxProbe" :description "p" :args nil
+                                  :function (lambda () (setq seen default-directory))))
+           (gptel-agent-execution-context-function #'ignore)
+           (copy (gptel-agent--contextualize-tool tool)))
+      (funcall (gptel-tool-function copy))
+      (should (equal seen dir)))))
+
+(ert-deftest gptel-agent-tools-context-async-initiation ()
+  ;; An async tool's callback is just its first argument; the context is in
+  ;; effect during initiation, which is when the tool captures
+  ;; `default-directory' into any process or buffer it creates.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (seen nil) (replied nil)
+           (ctx (file-name-as-directory (expand-file-name "ctx" dir)))
+           (tool (gptel-make-tool :name "CtxAsync" :description "p" :async t
+                                  :args (list '( :name "x" :type string
+                                                 :description "x"))
+                                  :function (lambda (cb x)
+                                              (setq seen default-directory)
+                                              (funcall cb (concat "got " x)))))
+           (gptel-agent-execution-context-function (lambda () ctx))
+           (copy (gptel-agent--contextualize-tool tool)))
+      (funcall (gptel-tool-function copy) (lambda (r) (setq replied r)) "arg")
+      (should (equal seen ctx))
+      (should (equal replied "got arg")))))
+
+(ert-deftest gptel-agent-tools-context-exempt-tool-untouched ()
+  ;; Exempt tools (session/harness tools) are passed through `eq'-identical:
+  ;; no copy, no wrapper.
+  (let* ((gptel--known-tools nil)
+         (tool (gptel-make-tool :name "Agent" :description "a" :args nil
+                                :function #'ignore)))
+    (should (member "Agent" gptel-agent-execution-context-exempt-tools))
+    (should (eq (gptel-agent--contextualize-tool tool) tool))))
+
+(ert-deftest gptel-agent-tools-contextualize-tools-specs ()
+  ;; Structs and resolvable names are wrapped; exempt tools and specs that
+  ;; do not resolve pass through untouched -- the latter for
+  ;; `gptel--apply-preset' to resolve, and such a tool runs unconfined.
+  (let* ((gptel--known-tools nil)
+         (real (gptel-make-tool :name "CtxReal" :description "r" :args nil
+                                :function #'ignore))
+         (exempt (gptel-make-tool :name "Agent" :description "a" :args nil
+                                  :function #'ignore))
+         (out (gptel-agent--contextualize-tools
+               (list real "CtxReal" "NoSuchToolXyz" exempt))))
+    (pcase-let ((`(,w-struct ,w-name ,missing ,kept) out))
+      (should (gptel-tool-p w-struct))
+      (should-not (eq w-struct real))
+      (should-not (eq (gptel-tool-function w-struct) (gptel-tool-function real)))
+      (should (gptel-tool-p w-name))
+      (should (equal (gptel-tool-name w-name) "CtxReal"))
+      (should-not (eq (gptel-tool-function w-name) (gptel-tool-function real)))
+      (should (equal missing "NoSuchToolXyz"))
+      (should (eq kept exempt)))))
+
+(ert-deftest gptel-agent-tools-context-confines-read ()
+  ;; End to end over the real Read tool: a relative path resolves inside
+  ;; the context, not against the caller's own directory.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((ctx (file-name-as-directory (expand-file-name "ctx" dir)))
+           (copy (gptel-agent--contextualize-tool (gptel-get-tool "Read"))))
+      (make-directory ctx)
+      (let ((default-directory ctx))
+        (gptel-agent-tools-tests--write "probe.txt" "ctx-probe\n"))
+      ;; Without a context the relative name misses (nothing at dir/probe.txt).
+      (let ((gptel-agent-execution-context-function nil))
+        (should-error (funcall (gptel-tool-function copy) "probe.txt")))
+      ;; With one, it reads the file inside the context.
+      (let ((gptel-agent-execution-context-function (lambda () ctx)))
+        (should (string-match-p "ctx-probe"
+                                (funcall (gptel-tool-function copy)
+                                         "probe.txt")))))))
+
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here

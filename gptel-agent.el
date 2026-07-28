@@ -381,12 +381,22 @@ top-level preset would receive the *global* subagent_type enum and could
 delegate to any agent at all — so a read-only agent like `gptel-plan'
 could reach write tools through `executor'.  `gptel-agent--task' applies
 the same restriction to sub-agents it dispatches; this is the equivalent
-for the path where the user picks the agent directly."
+for the path where the user picks the agent directly.
+
+Also wraps each tool for the execution context (see
+`gptel-agent-execution-context-function').  The wrap happens here, at
+registration, rather than when the preset is applied to a buffer,
+because the context is resolved lazily at tool-call time — the wrapper
+is inert until a context function is configured.  As with the enum
+narrowing, baking the wrapped structs into the preset's :tools makes
+them reach `gptel-tools' under any setter, including the buffer-local
+application the header-line toggle uses."
   (let ((spec (gptel-agent--plist-without plist :delegates-to)))
     (if (plist-member spec :tools)
         (plist-put spec :tools
-                   (gptel-agent--narrow-agent-tool
-                    (plist-get spec :tools) name))
+                   (gptel-agent--contextualize-tools
+                    (gptel-agent--narrow-agent-tool
+                     (plist-get spec :tools) name)))
       spec)))
 
 ;;;###autoload

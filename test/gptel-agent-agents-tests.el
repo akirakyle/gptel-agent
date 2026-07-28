@@ -236,5 +236,43 @@ resolve rather than be skipped as unknown."
                     (gptel-agent--tools-system-message
                      '("gptel-agent" "Read")))))))
 
+;;;; Execution context in registered presets
+
+(ert-deftest gptel-agent-agents-preset-tools-contextualized ()
+  "The registered preset's :tools carry execution-context wrappers.
+
+`gptel-agent--preset-spec' wraps at registration because the context is
+resolved lazily at call time; this test drives that registered copy end
+to end -- with no context function it behaves like the registry tool,
+and configuring one afterward confines it with no re-registration."
+  (gptel-agent-agents-tests--with-agents
+    (let* ((spec (gptel-get-preset 'gptel-agent))
+           (tools (cl-remove-if-not #'gptel-tool-p
+                                    (flatten-list (plist-get spec :tools))))
+           (read-copy (cl-find "Read" tools :key #'gptel-tool-name
+                               :test #'equal)))
+      ;; A confinable tool is baked in as a wrapped copy of the registry
+      ;; struct, not as a name for `gptel--apply-preset' to resolve.
+      (should read-copy)
+      (should-not (eq read-copy (gptel-get-tool "Read")))
+      (should-not (eq (gptel-tool-function read-copy)
+                      (gptel-tool-function (gptel-get-tool "Read"))))
+      ;; Setting a context function AFTER registration confines calls
+      ;; through the already-registered copy.
+      (let ((dir (file-name-as-directory
+                  (make-temp-file "gptel-agent-ctx" t))))
+        (unwind-protect
+            (progn
+              (with-temp-buffer
+                (insert "ctx-probe\n")
+                (write-region nil nil (expand-file-name "probe.txt" dir)
+                              nil 'silent))
+              (let ((gptel-agent-execution-context-function (lambda () dir)))
+                (should (string-match-p
+                         "ctx-probe"
+                         (funcall (gptel-tool-function read-copy)
+                                  "probe.txt")))))
+          (delete-directory dir t))))))
+
 (provide 'gptel-agent-agents-tests)
 ;;; gptel-agent-agents-tests.el ends here
