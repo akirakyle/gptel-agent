@@ -131,8 +131,33 @@ bookkeeping (\"TodoWrite\", \"Skill\").  Binding `default-directory'
 to a remote context around these confines nothing and can misdirect
 host-side work.
 
+\"Eval\" has its own confinement seam: `gptel-agent-eval-function' can
+retarget evaluation to another Emacs instance entirely, which is
+stronger than any directory binding.
+
 See `gptel-agent-execution-context-function'."
   :type '(repeat string)
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-eval-function nil
+  "Function that evaluates the Eval tool's expressions elsewhere.
+
+When nil (the default), Eval expressions are evaluated in this Emacs.
+
+When set, it is called with CALLBACK and EXPRESSION (the expression as
+a string) in the chat buffer each time the Eval tool runs.  If it
+returns non-nil, it has taken responsibility for evaluating EXPRESSION
+and must arrange for CALLBACK to be called exactly once with the result
+text; it must not call CALLBACK when returning nil.  If it returns nil,
+the expression is evaluated locally as usual.
+
+Deciding per call, in the chat buffer, lets the function key the target
+off the buffer's location -- for example, sending expressions from a
+chat inside a project to a dedicated development instance of Emacs for
+that project (which the agent may inspect, mutate and even crash) while
+chats elsewhere keep evaluating locally.  This is the Eval counterpart
+of `gptel-agent-execution-context-function'."
+  :type '(choice (const :tag "Evaluate locally" nil) function)
   :group 'gptel-agent)
 
 (defcustom gptel-agent-preset nil
@@ -1823,27 +1848,47 @@ Example: 'ls -la | head -20' or 'grep -i error app.log | tail -50'"))
  :include t
  :async t)
 
+(defun gptel-agent--eval-elisp (expression)
+  "Evaluate EXPRESSION (a string) in this Emacs; return the result text.
+The first sexp is read and evaluated with lexical binding; the
+%S-formatted value and any output printed to `standard-output' come
+back, and errors are reported as text."
+  (let ((standard-output (generate-new-buffer " *gptel-agent-eval-elisp*"))
+        (result nil) (output nil))
+    (unwind-protect
+        (condition-case err
+            (progn
+              (setq result (eval (read expression) t))
+              (when (> (buffer-size standard-output) 0)
+                (setq output (with-current-buffer standard-output (buffer-string))))
+              (concat
+               (format "Result:\n%S" result)
+               (and output (format "\n\nSTDOUT:\n%s" output))))
+          ((error user-error)
+           (concat
+            (format "Error: eval failed with error %S: %S"
+                    (car err) (cdr err))
+            (and output (format "\n\nSTDOUT:\n%s" output)))))
+      (kill-buffer standard-output))))
+
+(defun gptel-agent--eval (callback expression)
+  "Evaluate EXPRESSION for the Eval tool, reporting through CALLBACK.
+
+Offers the expression to `gptel-agent-eval-function' first -- the seam
+that retargets evaluation at another Emacs instance -- and evaluates
+locally when no such function is configured or it declines.  Async so a
+retargeted evaluation can complete from a process filter; the local
+path calls CALLBACK immediately."
+  (condition-case err
+      (unless (and gptel-agent-eval-function
+                   (funcall gptel-agent-eval-function callback expression))
+        (funcall callback (gptel-agent--eval-elisp expression)))
+    (error (funcall callback
+                    (format "Error: eval dispatch failed: %S" err)))))
+
 (gptel-make-tool
  :name "Eval"
- :function
- (lambda (expression)
-   (let ((standard-output (generate-new-buffer " *gptel-agent-eval-elisp*"))
-         (result nil) (output nil))
-     (unwind-protect
-         (condition-case err
-             (progn
-               (setq result (eval (read expression) t))
-               (when (> (buffer-size standard-output) 0)
-                 (setq output (with-current-buffer standard-output (buffer-string))))
-               (concat
-                (format "Result:\n%S" result)
-                (and output (format "\n\nSTDOUT:\n%s" output))))
-           ((error user-error)
-            (concat
-             (format "Error: eval failed with error %S: %S"
-                     (car err) (cdr err))
-             (and output (format "\n\nSTDOUT:\n%s" output)))))
-       (kill-buffer standard-output))))
+ :function #'gptel-agent--eval
  :description "Evaluate Elisp EXPRESSION and return result and any printed output.
 
 EXPRESSION can be anything to evaluate.  It can be a function call, a
@@ -1873,7 +1918,8 @@ demonstrate something to the user."
            :description "A single elisp sexp to evaluate."))
  :category "gptel-agent"
  :confirm t
- :include t)
+ :include t
+ :async t)
 
 (gptel-make-tool
  :name "WebSearch"

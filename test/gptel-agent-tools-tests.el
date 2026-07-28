@@ -743,5 +743,63 @@ event loop (and any due timers) until the callback fires or MAX-SECS
       (should (string-match-p "needle-xyz"
                               (gptel-agent--grep "needle-xyz" "/phantom"))))))
 
+;;;; Eval retargeting (gptel-agent-eval-function)
+
+;; The Eval tool is async so a retargeted evaluation can complete from a
+;; process filter; the local path calls the callback immediately.  The
+;; handler contract: return non-nil having taken responsibility for calling
+;; the callback exactly once, or return nil without touching it.
+
+(ert-deftest gptel-agent-tools-eval-local-fallback ()
+  ;; No handler configured: local evaluation, immediate callback.
+  (let ((gptel-agent-eval-function nil)
+        (replied nil))
+    (gptel-agent--eval (lambda (r) (setq replied r)) "(+ 2 3)")
+    (should (equal replied "Result:\n5"))))
+
+(ert-deftest gptel-agent-tools-eval-local-captures-output ()
+  (let ((gptel-agent-eval-function nil)
+        (replied nil))
+    (gptel-agent--eval (lambda (r) (setq replied r)) "(princ \"hi\")")
+    (should (string-match-p "STDOUT:\nhi" replied))))
+
+(ert-deftest gptel-agent-tools-eval-local-reports-errors ()
+  (let ((gptel-agent-eval-function nil)
+        (replied nil))
+    (gptel-agent--eval (lambda (r) (setq replied r)) "(error \"boom\")")
+    (should (string-match-p "Error: eval failed" replied))))
+
+(ert-deftest gptel-agent-tools-eval-handler-takes-over ()
+  ;; A handler that returns non-nil owns the evaluation: the expression is
+  ;; NOT evaluated locally (it would signal), and the callback receives
+  ;; whatever the handler sent.
+  (let* ((seen nil) (replied nil)
+         (gptel-agent-eval-function
+          (lambda (cb expr)
+            (setq seen expr)
+            (funcall cb "remote-result")
+            t)))
+    (gptel-agent--eval (lambda (r) (setq replied r)) "(error \"never runs\")")
+    (should (equal seen "(error \"never runs\")"))
+    (should (equal replied "remote-result"))))
+
+(ert-deftest gptel-agent-tools-eval-handler-declines ()
+  ;; A handler returning nil leaves evaluation local.
+  (let* ((asked nil) (replied nil)
+         (gptel-agent-eval-function
+          (lambda (_cb _expr) (setq asked t) nil)))
+    (gptel-agent--eval (lambda (r) (setq replied r)) "(+ 20 22)")
+    (should asked)
+    (should (equal replied "Result:\n42"))))
+
+(ert-deftest gptel-agent-tools-eval-dispatch-error-reported ()
+  ;; A handler that signals must not kill the (async) tool call silently:
+  ;; the error comes back through the callback for the model to read.
+  (let* ((gptel-agent-eval-function (lambda (_cb _expr) (error "daemon down")))
+         (replied nil))
+    (gptel-agent--eval (lambda (r) (setq replied r)) "(+ 1 1)")
+    (should (string-match-p "eval dispatch failed" replied))
+    (should (string-match-p "daemon down" replied))))
+
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here
