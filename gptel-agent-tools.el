@@ -811,6 +811,28 @@ initiation."
                 (apply fn args))))
       copy)))
 
+(defun gptel-agent--rebase-path (path)
+  "Return PATH, rebased into a remote `default-directory' if necessary.
+
+An absolute local file name used while `default-directory' is remote
+escapes the remote context: `expand-file-name' and the file primitives
+resolve absolute names as-is -- only relative names follow
+`default-directory'.  Prefix such a name with the remote identification
+so it denotes the same path on the remote side.  Relative names,
+already-remote names, nil, and every name under a local
+`default-directory' pass through unchanged, so tools behave exactly as
+before outside a remote context.
+
+Every file-taking tool routes its path arguments through this.  Keep it
+that way: \"Write\" alone rebasing (and only its directory argument, at
+that) is how absolute paths used to leak out of an execution context."
+  (let ((remote (and path (file-remote-p default-directory))))
+    (if (and remote
+             (file-name-absolute-p path)
+             (not (file-remote-p path)))
+        (concat remote path)
+      path)))
+
 (defun gptel-agent--contextualize-tools (tools)
   "Return TOOLS with each confinable tool wrapped to run in the execution context.
 
@@ -874,7 +896,10 @@ PARENT is the parent directory path,NAME is the name of the new
 directory to create."
   (condition-case errdata
       (progn
-        (make-directory (expand-file-name name parent) t)
+        ;; Rebase the joined name: NAME may be absolute, making
+        ;; `expand-file-name' ignore PARENT (see `gptel-agent--write-file').
+        (make-directory (gptel-agent--rebase-path (expand-file-name name parent))
+                        t)
         (format "Directory %s created/verified in %s" name parent))
     (error "Error creating directory %s in %s:\n%S" name parent errdata)))
 
@@ -892,6 +917,7 @@ found, or (without REPLACE-ALL) OLD-STR matches more than once.
 
 Returns a success message; signals an error on failure (caught and
 displayed by gptel)."
+  (setq path (gptel-agent--rebase-path path))
   (unless (file-readable-p path)
     (error "Error: File %s is not readable" path))
   (unless old-str
@@ -999,6 +1025,7 @@ LINE-NUMBER conventions:
 - 0 inserts at the beginning of the file
 - -1 inserts at the end of the file
 - N > 1 inserts before line N"
+  (setq path (gptel-agent--rebase-path path))
   (unless (file-readable-p path)
     (error "Error: File %s is not readable" path))
 
@@ -1066,9 +1093,10 @@ error if writing fails.
 PATH, FILENAME, and CONTENT must all be strings."
   (unless (and (stringp path) (stringp filename) (stringp content))
     (error "PATH, FILENAME or CONTENT is not a string, cancelling action"))
-  (when-let* ((remote (file-remote-p default-directory)))
-    (setq path (concat remote path)))
-  (let ((full-path (expand-file-name filename path)))
+  ;; Rebase the JOINED name: FILENAME may itself be absolute, in which
+  ;; case `expand-file-name' ignores PATH entirely -- rebasing only PATH
+  ;; (as this code once did) left that escape open.
+  (let ((full-path (gptel-agent--rebase-path (expand-file-name filename path))))
     ;; Read-before-overwrite / staleness guard (no-op outside a request, and
     ;; for a brand-new file).
     (gptel-agent--ledger-check full-path)
@@ -1131,8 +1159,10 @@ Raises an error if PATTERN is empty, PATH is not readable, or the
   (when (string-empty-p pattern)
     (error "Error: pattern must not be empty"))
   (if path
-      (unless (and (file-readable-p path) (file-directory-p path))
-        (error "Error: path %s is not readable" path))
+      (progn
+        (setq path (gptel-agent--rebase-path path))
+        (unless (and (file-readable-p path) (file-directory-p path))
+          (error "Error: path %s is not readable" path)))
     (setq path "."))
   (unless (executable-find "tree" t)
     (error "Error: Executable `tree` not found.  This tool cannot be used"))
@@ -1189,6 +1219,7 @@ With no range given the whole file is read, subject to
 Each returned line is prefixed with its line number (`cat -n' style) via
 `gptel-agent--number-lines'; the prefix is for reference only and is not
 part of the file's contents."
+  (setq filename (gptel-agent--rebase-path filename))
   (unless (file-readable-p filename)
     (error "Error: File %s is not readable" filename))
 
@@ -1275,6 +1306,7 @@ file.  Results are sorted by modification time.
 A search that matches nothing returns a \"No matches found\" message:
 the searchers exit 1 in that case, which reports an empty result, not a
 failure.  Only exit codes of 2 or more are reported as errors."
+  (setq path (gptel-agent--rebase-path path))
   (unless (file-readable-p path)
     (error "Error: File or directory %s is not readable" path))
   (let* ((full-path (expand-file-name (substitute-in-file-name path)))

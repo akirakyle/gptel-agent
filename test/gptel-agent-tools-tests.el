@@ -653,5 +653,95 @@ event loop (and any due timers) until the callback fires or MAX-SECS
                                 (funcall (gptel-tool-function copy)
                                          "probe.txt")))))))
 
+;;;; Path rebasing (the absolute-path escape)
+
+;; Inside a remote `default-directory' (an execution context), an absolute
+;; LOCAL path ignores the remote prefix entirely and acts on the host --
+;; only relative names follow `default-directory'.  `gptel-agent--rebase-path'
+;; closes that; these tests pin the helper's contract and, via redirection
+;; stubs, that every file-taking tool acts on the helper's RESULT rather
+;; than its input.
+
+(ert-deftest gptel-agent-tools-rebase-path-contract ()
+  (require 'tramp)
+  (let ((default-directory "/ssh:h:/tmp/"))
+    ;; Absolute local names gain the remote prefix.
+    (should (equal (gptel-agent--rebase-path "/etc/hostname")
+                   "/ssh:h:/etc/hostname"))
+    ;; Relative and already-remote names pass through.
+    (should (equal (gptel-agent--rebase-path "foo.el") "foo.el"))
+    (should (equal (gptel-agent--rebase-path "/ssh:h:/etc/hostname")
+                   "/ssh:h:/etc/hostname"))
+    (should-not (gptel-agent--rebase-path nil)))
+  ;; Under a local default-directory the helper is inert.
+  (gptel-agent-tools-tests--in-temp-dir
+    (should (equal (gptel-agent--rebase-path "/etc/hostname") "/etc/hostname"))
+    (should (equal (gptel-agent--rebase-path "foo.el") "foo.el"))))
+
+(ert-deftest gptel-agent-tools-rebase-read-routed ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((real (gptel-agent-tools-tests--write "real.txt" "real-content\n")))
+      (cl-letf (((symbol-function 'gptel-agent--rebase-path)
+                 (lambda (_) real)))
+        (should (string-match-p "real-content"
+                                (gptel-agent--read-file-lines "phantom.txt")))))))
+
+(ert-deftest gptel-agent-tools-rebase-edit-routed ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((real (gptel-agent-tools-tests--write "real.txt" "hello\n")))
+      (cl-letf (((symbol-function 'gptel-agent--rebase-path)
+                 (lambda (_) real)))
+        (gptel-agent--edit-files "phantom.txt" "hello" "bye"))
+      (should (equal (gptel-agent-tools-tests--slurp real) "bye\n")))))
+
+(ert-deftest gptel-agent-tools-rebase-insert-routed ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((real (gptel-agent-tools-tests--write "real.txt" "hello\n")))
+      (cl-letf (((symbol-function 'gptel-agent--rebase-path)
+                 (lambda (_) real)))
+        (gptel-agent--insert-in-file "phantom.txt" 0 "top\n"))
+      (should (equal (gptel-agent-tools-tests--slurp real) "top\nhello\n")))))
+
+(ert-deftest gptel-agent-tools-rebase-write-routed-joined ()
+  ;; Write must rebase the JOINED path: an absolute `filename' argument
+  ;; makes `expand-file-name' ignore the directory argument, so rebasing
+  ;; only the directory (the old behavior) still escaped.
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((real (expand-file-name "real.txt" dir))
+          (joined nil))
+      (cl-letf (((symbol-function 'gptel-agent--rebase-path)
+                 (lambda (p) (setq joined p) real)))
+        (gptel-agent--write-file dir "/phantom/abs.txt" "written\n"))
+      ;; The helper saw the joined name, with the absolute filename having
+      ;; overridden the directory -- exactly the old escape's shape.
+      (should (equal joined "/phantom/abs.txt"))
+      (should (equal (gptel-agent-tools-tests--slurp real) "written\n")))))
+
+(ert-deftest gptel-agent-tools-rebase-mkdir-routed ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((real (expand-file-name "made" dir)))
+      (cl-letf (((symbol-function 'gptel-agent--rebase-path)
+                 (lambda (_) real)))
+        (gptel-agent--make-directory "/phantom" "sub"))
+      (should (file-directory-p real)))))
+
+(ert-deftest gptel-agent-tools-rebase-glob-routed ()
+  ;; Not `skip-unless': it SKIPs spuriously under guilemacs batch ERT.
+  (when (executable-find "tree")
+    (gptel-agent-tools-tests--in-temp-dir
+      (gptel-agent-tools-tests--write "real-target.txt" "x\n")
+      (cl-letf (((symbol-function 'gptel-agent--rebase-path)
+                 (lambda (_) dir)))
+        (should (string-match-p "real-target"
+                                (gptel-agent--glob "real-target*" "/phantom")))))))
+
+(ert-deftest gptel-agent-tools-rebase-grep-routed ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (gptel-agent-tools-tests--write "real.txt" "needle-xyz\n")
+    (cl-letf (((symbol-function 'gptel-agent--rebase-path)
+               (lambda (_) dir)))
+      (should (string-match-p "needle-xyz"
+                              (gptel-agent--grep "needle-xyz" "/phantom"))))))
+
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here
