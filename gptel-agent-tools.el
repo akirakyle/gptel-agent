@@ -160,6 +160,33 @@ of `gptel-agent-execution-context-function'."
   :type '(choice (const :tag "Evaluate locally" nil) function)
   :group 'gptel-agent)
 
+(defcustom gptel-agent-tool-dispatch-function nil
+  "Function that runs whole tool calls somewhere else entirely.
+
+When nil (the default), tool bodies run in this Emacs (inside the
+execution context's `default-directory' binding, if any).
+
+When set, it is called with TOOL (the `gptel-tool' struct) and ARGS --
+the exact argument list the tool's function would receive, including
+the leading callback for an async tool -- in the chat buffer, with
+`default-directory' already bound to the execution context.  Return nil
+to decline, in which case the tool's own function runs locally as
+usual.  To own the call, return a cons cell (handled . RESULT): for a
+sync tool RESULT is used as the tool call's result; for an async tool
+the function must have arranged for the callback to be called exactly
+once, and RESULT is ignored.
+
+This is the whole-body counterpart of
+`gptel-agent-execution-context-function': instead of confining a
+locally-running body through a remote `default-directory' (fail-open --
+an operation that resolves paths without consulting file name handlers
+escapes silently), a dispatcher can marshal the call to a runner inside
+the boundary, where escapes are impossible by construction.  Tools
+named in `gptel-agent-execution-context-exempt-tools' never reach this
+function."
+  :type '(choice (const :tag "Run tool bodies locally" nil) function)
+  :group 'gptel-agent)
+
 (defcustom gptel-agent-preset nil
   "gptel preset to apply when calling sub-agents.
 
@@ -833,7 +860,16 @@ initiation."
       (setf (gptel-tool-function copy)
             (lambda (&rest args)
               (let ((default-directory (gptel-agent--execution-context)))
-                (apply fn args))))
+                ;; A dispatcher may take the whole call (see
+                ;; `gptel-agent-tool-dispatch-function'); the cons
+                ;; wrapping distinguishes "handled, result is nil"
+                ;; from "declined".
+                (if-let* ((handled
+                           (and gptel-agent-tool-dispatch-function
+                                (funcall gptel-agent-tool-dispatch-function
+                                         tool args))))
+                    (cdr handled)
+                  (apply fn args)))))
       copy)))
 
 (defun gptel-agent--rebase-path (path)

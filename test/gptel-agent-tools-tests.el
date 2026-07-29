@@ -614,6 +614,99 @@ event loop (and any due timers) until the callback fires or MAX-SECS
     (should (member "Agent" gptel-agent-execution-context-exempt-tools))
     (should (eq (gptel-agent--contextualize-tool tool) tool))))
 
+;; The dispatch function is the whole-body counterpart of the context
+;; binding: it rides the same wrapper on the same per-request copy, is
+;; consulted at CALL time (so it can be configured after registration,
+;; like the context function), and sees `default-directory' already
+;; bound to the execution context.  The cons return distinguishes
+;; "handled, result nil" from "declined".
+
+(ert-deftest gptel-agent-tools-dispatch-owns-sync-call ()
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (body-ran nil) (seen-tool nil) (seen-args nil)
+           (tool (gptel-make-tool :name "DispProbe" :description "p"
+                                  :args (list '( :name "x" :type string
+                                                 :description "x"))
+                                  :function (lambda (_x) (setq body-ran t) "local")))
+           (gptel-agent-tool-dispatch-function
+            (lambda (tl args)
+              (setq seen-tool tl seen-args args)
+              (cons 'handled "remote")))
+           (copy (gptel-agent--contextualize-tool tool)))
+      (should (equal (funcall (gptel-tool-function copy) "a") "remote"))
+      (should-not body-ran)
+      (should (eq seen-tool tool))
+      (should (equal seen-args '("a"))))))
+
+(ert-deftest gptel-agent-tools-dispatch-handled-nil-result ()
+  ;; (handled . nil) means "I ran it, the result is nil" -- the body must
+  ;; NOT also run.  This is what the cons wrapping exists for.
+  (let* ((gptel--known-tools nil)
+         (body-ran nil)
+         (tool (gptel-make-tool :name "DispProbe" :description "p" :args nil
+                                :function (lambda () (setq body-ran t) "local")))
+         (gptel-agent-tool-dispatch-function (lambda (_tl _args) (cons 'handled nil)))
+         (copy (gptel-agent--contextualize-tool tool)))
+    (should (equal (funcall (gptel-tool-function copy)) nil))
+    (should-not body-ran)))
+
+(ert-deftest gptel-agent-tools-dispatch-decline-runs-body ()
+  (let* ((gptel--known-tools nil)
+         (tool (gptel-make-tool :name "DispProbe" :description "p" :args nil
+                                :function (lambda () "local")))
+         (gptel-agent-tool-dispatch-function #'ignore)
+         (copy (gptel-agent--contextualize-tool tool)))
+    (should (equal (funcall (gptel-tool-function copy)) "local"))))
+
+(ert-deftest gptel-agent-tools-dispatch-sees-execution-context ()
+  ;; The dispatcher runs inside the context binding, so it can read the
+  ;; confined directory off `default-directory' (that is how a workspace
+  ;; dispatcher finds its container).
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (seen nil)
+           (ctx (file-name-as-directory (expand-file-name "ctx" dir)))
+           (tool (gptel-make-tool :name "DispProbe" :description "p" :args nil
+                                  :function #'ignore))
+           (gptel-agent-execution-context-function (lambda () ctx))
+           (gptel-agent-tool-dispatch-function
+            (lambda (_tl _args) (setq seen default-directory) (cons 'handled "r")))
+           (copy (gptel-agent--contextualize-tool tool)))
+      (funcall (gptel-tool-function copy))
+      (should (equal seen ctx)))))
+
+(ert-deftest gptel-agent-tools-dispatch-async-owns-callback ()
+  ;; For an async tool the callback arrives as (car args); an owning
+  ;; dispatcher calls it and the body never runs.
+  (let* ((gptel--known-tools nil)
+         (body-ran nil) (replied nil)
+         (tool (gptel-make-tool :name "DispAsync" :description "p" :async t
+                                :args nil
+                                :function (lambda (_cb) (setq body-ran t))))
+         (gptel-agent-tool-dispatch-function
+          (lambda (_tl args)
+            (funcall (car args) "async-remote")
+            (cons 'handled t)))
+         (copy (gptel-agent--contextualize-tool tool)))
+    (funcall (gptel-tool-function copy) (lambda (r) (setq replied r)))
+    (should (equal replied "async-remote"))
+    (should-not body-ran)))
+
+(ert-deftest gptel-agent-tools-dispatch-configured-late ()
+  ;; Like the context function: the copy is made while no dispatcher is
+  ;; configured, and setting one later reaches calls through it.
+  (let* ((gptel--known-tools nil)
+         (tool (gptel-make-tool :name "DispProbe" :description "p" :args nil
+                                :function (lambda () "local")))
+         (copy (let ((gptel-agent-tool-dispatch-function nil))
+                 (gptel-agent--contextualize-tool tool))))
+    (let ((gptel-agent-tool-dispatch-function nil))
+      (should (equal (funcall (gptel-tool-function copy)) "local")))
+    (let ((gptel-agent-tool-dispatch-function
+           (lambda (_tl _args) (cons 'handled "remote"))))
+      (should (equal (funcall (gptel-tool-function copy)) "remote")))))
+
 (ert-deftest gptel-agent-tools-contextualize-tools-specs ()
   ;; Structs and resolvable names are wrapped; exempt tools and specs that
   ;; do not resolve pass through untouched -- the latter for
