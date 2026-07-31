@@ -187,6 +187,33 @@ function."
   :type '(choice (const :tag "Run tool bodies locally" nil) function)
   :group 'gptel-agent)
 
+(defcustom gptel-agent-file-contents-function nil
+  "Function returning a file's contents for host-side presentation.
+
+When nil (the default), the confirmation previews read files in this
+Emacs, as they always have.
+
+Previews are the one place a tool's file is read OUTSIDE the tool call:
+they render in the chat buffer, before confirmation, and so are not
+reached by `gptel-agent-execution-context-function' -- that binds
+`default-directory' inside the tool's own function.  A preview reading
+locally therefore reads THIS machine at whatever path the model asked
+for, even when the call it is previewing will run somewhere else
+entirely.  Setting this function closes that gap by sending the read
+wherever the tool itself will run, which also makes the preview show
+the file that will actually be edited rather than a same-named local
+one.
+
+It is called with PATH.  Return nil to decline, and the file is read
+locally as usual.  To own the read, return a cons cell (handled
+. CONTENTS): CONTENTS is the file's text, or nil if it cannot be read
+there.
+
+This is the presentation-side counterpart of
+`gptel-agent-tool-dispatch-function'."
+  :type '(choice (const :tag "Read files locally" nil) function)
+  :group 'gptel-agent)
+
 (defcustom gptel-agent-preset nil
   "gptel preset to apply when calling sub-agents.
 
@@ -1033,6 +1060,18 @@ set `replace_all' to replace every match")
           (error "Error: Could not find old_str \"%s\" in file %s"
                  (truncate-string-to-width old-str 20) path))))))
 
+(defun gptel-agent--preview-file-contents (path)
+  "Return PATH's contents for a preview, or nil if it cannot be read.
+
+Routes through `gptel-agent-file-contents-function' when one is set, so
+the preview reads the file where the tool call will run instead of
+reading this machine at the same name."
+  (if-let* ((handled (and gptel-agent-file-contents-function
+                          (funcall gptel-agent-file-contents-function path))))
+      (cdr handled)
+    (and (file-readable-p path)
+         (with-temp-buffer (insert-file-contents path) (buffer-string)))))
+
 (defun gptel-agent--insert-in-file-preview-setup (arg-values _info)
   "Preview setup for Insert.
 INFO is the tool call info plist.
@@ -1046,10 +1085,11 @@ ARG-VALUES is a list: (path line-number new-str)"
               (propertize (concat "\"" path "\"")
                           'font-lock-face 'font-lock-constant-face)
               ")\n")
-      (if (file-readable-p path)
+      (if-let* ((contents (gptel-agent--preview-file-contents path)))
           (insert
            (with-temp-buffer       ;NEW-STR with context lines, styled as a diff
-             (insert-file-contents path)
+             (insert contents)
+             (goto-char (point-min)) ;`insert' leaves point at the end
              (pcase line-number
                (-1 (goto-char (point-max)))
                (_ (forward-line line-number)))
