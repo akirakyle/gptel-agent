@@ -813,6 +813,48 @@ diagnostics."
       (insert-file-contents-literally path)
       (secure-hash 'sha256 (current-buffer)))))
 
+(defconst gptel-agent-tool-ledger-alist
+  '(("Read"   nil t)
+    ("Edit"   t   t)
+    ("Insert" t   t)
+    ("Write"  t   t))
+  "Tools that consult the read ledger, as (NAME CHECK-P NOTE-P).
+
+Together with `gptel-agent-tool-ledger-path' this is the single
+description of which calls the ledger governs and which file each one
+governs.  It exists because the ledger cannot always run where the tool
+body does: `gptel--current-tool-ledger' is per-request state in this
+Emacs, so a dispatcher that runs bodies out of process (see
+`gptel-agent-tool-dispatch-function') has to apply the ledger itself,
+around the marshalled call.  Anything that worked that out
+independently would be a second copy of this mapping, free to fall out
+of step with the bodies below and to stop governing a tool in complete
+silence -- a ledger that governs nothing looks exactly like one that
+finds nothing wrong.")
+
+(defun gptel-agent-tool-ledger-ops (name)
+  "Return (CHECK-P . NOTE-P) for tool NAME, or nil if it has no ledger."
+  (when-let* ((entry (assoc name gptel-agent-tool-ledger-alist)))
+    (cons (nth 1 entry) (nth 2 entry))))
+
+(defun gptel-agent-tool-ledger-path (name arg-values)
+  "Return the file tool NAME's ledger governs when called with ARG-VALUES.
+
+Nil when NAME keeps no ledger or its arguments do not name a file.
+These expressions are the ones the tool bodies use; the suite pins that
+correspondence for every entry in `gptel-agent-tool-ledger-alist', so a
+body that changes how it names its file fails a test instead of quietly
+losing its guard.  Note \"Write\"'s JOINED name: FILENAME may itself be
+absolute, in which case PATH is ignored entirely."
+  (pcase name
+    ((or "Read" "Edit" "Insert")
+     (and (stringp (nth 0 arg-values))
+          (gptel-agent--rebase-path (nth 0 arg-values))))
+    ("Write"
+     (and (stringp (nth 0 arg-values)) (stringp (nth 1 arg-values))
+          (gptel-agent--rebase-path
+           (expand-file-name (nth 1 arg-values) (nth 0 arg-values)))))))
+
 (defun gptel-agent--ledger-note (path)
   "Record PATH's truename and current content hash in the read ledger.
 Called after a `Read' or a successful write.  No-op without a ledger or

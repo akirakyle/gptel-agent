@@ -894,5 +894,74 @@ event loop (and any due timers) until the callback fires or MAX-SECS
     (should (string-match-p "eval dispatch failed" replied))
     (should (string-match-p "daemon down" replied))))
 
+;;;; Ledger description vs the bodies
+;;
+;; `gptel-agent-tool-ledger-alist' / `-path' exist so an out-of-process
+;; runner can apply the ledger without recomputing any of it (the host
+;; half of the workspace-confinement runner used to carry its own copy,
+;; which is exactly the thing that can silently stop governing a tool).
+;; That only holds while the description agrees with what the bodies
+;; actually do, so pin both directions: every described tool names the
+;; file its body ledgers, and no body ledgers a file without being
+;; described.
+
+(defun gptel-agent-tools-tests--observed-ledger-path (thunk)
+  "Return the path THUNK's tool body passes to the ledger, if any."
+  (let (seen)
+    (cl-letf (((symbol-function 'gptel-agent--ledger-check)
+               (lambda (p) (setq seen (or seen p))))
+              ((symbol-function 'gptel-agent--ledger-note)
+               (lambda (p) (setq seen (or seen p)))))
+      (ignore-errors (funcall thunk)))
+    seen))
+
+(ert-deftest gptel-agent-tools-ledger-path-matches-the-bodies ()
+  "Each described tool names the same file its body ledgers."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (cases
+            `(("Read"   (,p nil nil)      ,(lambda () (gptel-agent--read-file-lines p nil nil)))
+              ("Edit"   (,p "hello" "bye") ,(lambda () (gptel-agent--edit-files p "hello" "bye")))
+              ("Insert" (,p 0 "x")         ,(lambda () (gptel-agent--insert-in-file p 0 "x")))
+              ("Write"  (,dir "a.txt" "z") ,(lambda () (gptel-agent--write-file dir "a.txt" "z"))))))
+      (pcase-dolist (`(,name ,args ,thunk) cases)
+        (let ((observed (gptel-agent-tools-tests--observed-ledger-path thunk))
+              (described (gptel-agent-tool-ledger-path name args)))
+          (should observed)             ;the body really does ledger
+          (should (equal (file-truename described)
+                         (file-truename observed))))))))
+
+(ert-deftest gptel-agent-tools-ledger-alist-covers-every-body ()
+  "No tool body consults the ledger without being described.
+
+Scans the source for the ledger call sites and maps each to its
+enclosing function, so a newly ledgered tool that nobody added to
+`gptel-agent-tool-ledger-alist' fails here rather than losing its guard
+wherever the ledger runs out of process."
+  (let ((src (locate-library "gptel-agent-tools.el"))
+        (found '()))
+    (should src)
+    (with-temp-buffer
+      (insert-file-contents src)
+      (goto-char (point-min))
+      (let (current)
+        (while (not (eobp))
+          (cond
+           ((looking-at "^(defun \\([^ \n]+\\)") (setq current (match-string 1)))
+           ((and current
+                 (looking-at ".*(gptel-agent--ledger-\\(check\\|note\\) ")
+                 ;; Skip the definitions themselves and the accessor.
+                 (not (string-prefix-p "gptel-agent--ledger-" current)))
+            (cl-pushnew current found :test #'equal)))
+          (forward-line 1))))
+    (should (equal (sort found #'string<)
+                   '("gptel-agent--edit-files"
+                     "gptel-agent--insert-in-file"
+                     "gptel-agent--read-file-lines"
+                     "gptel-agent--write-file")))
+    ;; ...and each of those is a tool the alist describes.
+    (should (equal (sort (mapcar #'car gptel-agent-tool-ledger-alist) #'string<)
+                   '("Edit" "Insert" "Read" "Write")))))
+
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here
