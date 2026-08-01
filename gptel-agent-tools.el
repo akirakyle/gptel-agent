@@ -835,6 +835,7 @@ diagnostics."
 ;; therefore unguarded, as it is also unconfined.  With no ledger bound the
 ;; guard is a no-op either way, so direct/standalone use is unaffected.
 (defvar gptel--current-tool-ledger)
+(defvar gptel--current-tool-call)
 
 (defun gptel-agent--file-content-hash (path)
   "Return a content hash of regular file PATH, or nil if not hashable."
@@ -899,23 +900,131 @@ entirely."
           (gptel-agent--rebase-path
            (expand-file-name (nth 1 arg-values) (nth 0 arg-values)))))))
 
+(defvar gptel-agent--in-subagent-call nil
+  "Non-nil while a tool call dispatched by a sub-agent is running.
+
+Bound by the wrapper on a sub-agent's own tool copies (see
+`gptel-agent--contextualize-tools'), and consulted by the ledger to stay
+off the conversation evidence in `gptel-agent--ledger-conversation-hash'
+-- see there for why.  A dynamic binding rather than a flag on the copy
+so that it holds even if a copy is wrapped twice: the sub-agent's
+wrapper is the outer one, and its extent covers any inner wrapper for
+the synchronous calls the ledger governs.")
+
+(defun gptel-agent--ledger-stamp (truename hash)
+  "Record TRUENAME's HASH on the tool call currently being applied.
+
+Storage is `:meta' on gptel's own tool-call plist, which gptel prints
+into the chat buffer and reads back on later requests -- so the evidence
+lives exactly as long as the call that produced it is visible in the
+conversation, and rewinding or editing that call away takes it with
+them.  A no-op outside a tool call, and wherever gptel is not carrying
+one (a body invoked directly), which costs only the cross-request half
+of the guard."
+  (when (and gptel--current-tool-call truename hash)
+    ;; `plist-put' on a non-nil plist mutates in place, so this reaches
+    ;; every holder of the call -- including the display code that will
+    ;; print it.
+    (plist-put gptel--current-tool-call :meta
+               (list :file-state (cons truename hash)))))
+
+(defun gptel-agent--ledger-block-file-state (pos)
+  "Return the (TRUENAME . HASH) stamped on the tool block at POS, or nil.
+
+POS is the start of a `(tool . ID)' region, whose first form is the
+printed call.  Unreadable is treated as unstamped: hand-editing the
+interior of a block can corrupt it, and gptel's own parser tolerates
+that the same way."
+  (save-excursion
+    (goto-char pos)
+    (condition-case nil
+        (let ((call (read (current-buffer))))
+          (and (consp call)
+               (plist-get (plist-get call :meta) :file-state)))
+      (error nil))))
+
+(defun gptel-agent--ledger-conversation-hash (truename)
+  "Return the hash TRUENAME was last stamped with in the visible chat, or nil.
+
+This is the cross-request half of the guard.  The request ledger spans
+one `gptel-send' plus its tool turns, but a `Read' from an earlier
+request is still in front of the model, and refusing an edit it can see
+the contents of is a false refusal.  So on a ledger miss, ask the
+conversation.
+
+The chat buffer is the right place to ask precisely because gptel has no
+session: rewinding, or editing a past exchange away, removes the tool
+block and with it this evidence, which is what keeps the guard honest
+about what the model can still see.  Reading it back from the buffer
+rather than from the request's `:data' is deliberate -- the parsed
+prompts are in backend API format, and the converters drop `:meta'.
+
+Nothing is consulted for a sub-agent: its calls are not rendered into
+any buffer, so the blocks here belong to the PARENT's conversation, and
+its own model never saw them.  Its whole life is one request anyway, so
+the request ledger already covers it.
+
+Runs in the buffer the call is being applied from, which for a chat
+request is its own.  A caller that applies tool calls from some other
+buffer finds no evidence and the guard refuses -- the safe direction.
+
+Two things this rides on, both fail-safe.  It needs tool blocks to be
+rendered at all: with `gptel-include-tool-results' nil there are none,
+and the guard is back to spanning one request.  And with that set to
+`call', the block is written but the RESULT text is replaced on replay
+-- so the read is still attested here while its contents are no longer
+in front of the model.  That is allowed deliberately: the read did
+happen in this conversation, and eliding old results is the user's own
+context trade-off, not a change of who read what."
+  (unless gptel-agent--in-subagent-call
+    (save-excursion
+      (save-restriction
+        (widen)
+        (let ((pos (point-min)) (hash nil))
+          (while (< pos (point-max))
+            (let ((val (get-char-property pos 'gptel)))
+              (when (and (consp val) (eq (car val) 'tool))
+                (when-let* ((state (gptel-agent--ledger-block-file-state pos))
+                            ((equal (car state) truename)))
+                  ;; Keep scanning: the newest stamp wins.
+                  (setq hash (cdr state)))))
+            (setq pos (next-single-char-property-change pos 'gptel)))
+          hash)))))
+
+(defun gptel-agent--ledger-recorded-hash (ledger truename)
+  "Return the hash recorded for TRUENAME, or `absent' if there is none.
+
+The request LEDGER first -- it is authoritative within a request, and
+within one the context only grows, so it cannot go stale.  Then the
+conversation, which is what extends the guard across requests."
+  (let ((in-request (gethash truename ledger 'absent)))
+    (if (not (eq in-request 'absent))
+        in-request
+      (or (gptel-agent--ledger-conversation-hash truename) 'absent))))
+
 (defun gptel-agent--ledger-note (ledger path)
   "Record PATH's truename and current content hash in LEDGER.
-Called after a `Read' or a successful write.  No-op for a file that is
-not a hashable regular file."
+Called after a `Read' or a successful write.  Also stamps the call, so
+the record outlives this request.  No-op for a file that is not a
+hashable regular file."
   (let ((facts (gptel-agent--file-query 'facts path)))
     (when (and (plist-get facts :regular) (plist-get facts :hash))
-      (puthash (plist-get facts :truename) (plist-get facts :hash) ledger))))
+      (puthash (plist-get facts :truename) (plist-get facts :hash) ledger)
+      (gptel-agent--ledger-stamp (plist-get facts :truename)
+                                 (plist-get facts :hash)))))
 
 (defun gptel-agent--ledger-check (ledger path)
   "Signal an error if PATH may not be safely modified, per LEDGER.
 
 Refuses to modify an existing regular file that was not read in this
 context, or whose content changed since it was last read or written.  A
-brand-new file (one that does not yet exist) is always allowed."
+brand-new file (one that does not yet exist) is always allowed.
+\"Context\" spans the conversation, not just this request -- see
+`gptel-agent--ledger-recorded-hash'."
   (let ((facts (gptel-agent--file-query 'facts path)))
     (when (and (plist-get facts :exists) (plist-get facts :regular))
-      (let ((recorded (gethash (plist-get facts :truename) ledger 'absent)))
+      (let ((recorded (gptel-agent--ledger-recorded-hash
+                       ledger (plist-get facts :truename))))
         (cond
          ((eq recorded 'absent)
           (error "Error: Refusing to modify %s: it has not been read in this \
@@ -980,8 +1089,13 @@ buffer; falls back to `default-directory' when it is unset or declines."
            (funcall gptel-agent-execution-context-function))
       default-directory))
 
-(defun gptel-agent--contextualize-tool (tool)
+(defun gptel-agent--contextualize-tool (tool &optional subagent)
   "Return TOOL, or a copy of it that runs in the execution context.
+
+With SUBAGENT non-nil the copy also binds
+`gptel-agent--in-subagent-call' around the call, marking it as a
+sub-agent's own -- which keeps the read ledger off conversation evidence
+that belongs to the parent.
 
 The copy's function binds `default-directory' to the value of
 `gptel-agent--execution-context', applies the read-before-write ledger
@@ -1003,7 +1117,9 @@ initiation."
           (fn (gptel-tool-function tool)))
       (setf (gptel-tool-function copy)
             (lambda (&rest args)
-              (let ((default-directory (gptel-agent--execution-context)))
+              (let ((default-directory (gptel-agent--execution-context))
+                    (gptel-agent--in-subagent-call
+                     (or subagent gptel-agent--in-subagent-call)))
                 ;; Read-before-write guard around the whole call, inside
                 ;; the context binding it resolves paths against.  It
                 ;; wraps the dispatch below rather than sitting in the
@@ -1046,8 +1162,11 @@ that) is how absolute paths used to leak out of an execution context."
         (concat remote path)
       path)))
 
-(defun gptel-agent--contextualize-tools (tools)
+(defun gptel-agent--contextualize-tools (tools &optional subagent)
   "Return TOOLS with each confinable tool wrapped to run in the execution context.
+
+SUBAGENT is passed through to `gptel-agent--contextualize-tool'; pass it
+when wrapping the tools of a sub-agent being dispatched.
 
 TOOLS is a list of `gptel-tool' structs or of tool specs accepted by
 `gptel-get-tool' -- structs when wrapping the dynamic `gptel-tools' for
@@ -1061,8 +1180,11 @@ tool not yet defined at registration time) passes through untouched for
      (let ((resolved (if (gptel-tool-p spec) spec
                        (ignore-errors (gptel-get-tool spec)))))
        (cond
-        ((gptel-tool-p resolved) (gptel-agent--contextualize-tool resolved))
-        ((consp resolved) (mapcar #'gptel-agent--contextualize-tool resolved))
+        ((gptel-tool-p resolved)
+         (gptel-agent--contextualize-tool resolved subagent))
+        ((consp resolved)
+         (mapcar (lambda (t*) (gptel-agent--contextualize-tool t* subagent))
+                 resolved))
         (t spec))))
    tools))
 
@@ -1927,7 +2049,8 @@ PROMPT is the detailed prompt instructing the agent on what is required."
     ;; `gptel-tools' to fresh registry structs, so the parent's own
     ;; context wrappers do not carry over.
     (let* ((gptel-tools (gptel-agent--contextualize-tools
-                         (gptel-agent--narrow-agent-tool gptel-tools agent-type)))
+                         (gptel-agent--narrow-agent-tool gptel-tools agent-type)
+                         'subagent))
            (info (gptel-fsm-info gptel--fsm-last))
            (where (or (plist-get info :tracking-marker)
                       (plist-get info :position)))

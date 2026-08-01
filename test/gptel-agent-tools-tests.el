@@ -484,6 +484,154 @@ key, staleness and all -- without consulting the local disk."
       (let ((err (should-error (gptel-agent-tools-tests--call "Edit" p "bye" "ciao"))))
         (should (string-match-p "changed on disk" (cadr err)))))))
 
+;;;; Ledger evidence carried by the conversation
+;;
+;; The request ledger spans one `gptel-send'.  These cover the other half:
+;; a stamp on the tool call, which gptel prints into the chat buffer, so a
+;; `Read' from an earlier request still counts for as long as the model can
+;; see it -- and stops counting the moment it cannot.
+
+(defun gptel-agent-tools-tests--render-call (call result)
+  "Render CALL with RESULT into the current buffer, as a chat would.
+
+Drives `gptel--display-tool-results' itself rather than reproducing the
+block format here.  That is the point: the stamp is only worth anything
+if it survives gptel's own write-then-read-back, and a copy of the
+format in this file would keep passing after the real one moved."
+  (let* ((gptel-include-tool-results t)
+         (tool (gptel-get-tool (plist-get call :name)))
+         (info (list :position (copy-marker (point))
+                     :tool-use (list call)
+                     :tools (list tool)
+                     ;; gptel calls this as (TEXT INFO RAW), and expects
+                     ;; it to leave :tracking-marker behind, as the real
+                     ;; insert-response callbacks do.
+                     :callback (lambda (text info* &rest _)
+                                 (goto-char (point-max))
+                                 (insert text)
+                                 (plist-put info* :tracking-marker
+                                            (copy-marker (point)))))))
+    (gptel--display-tool-results
+     (list (list tool (plist-get call :args) result)) info)))
+
+(ert-deftest gptel-agent-tools-ledger-stamps-the-call ()
+  "A note stamps the call, so gptel can carry it into the conversation."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (call (list :name "Read" :args '(:path "a.txt")))
+           (gptel--current-tool-call call)
+           (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (gptel-agent-tools-tests--call "Read" p)
+      (let ((state (plist-get (plist-get call :meta) :file-state)))
+        (should (equal (car state) (file-truename p)))
+        (should (equal (cdr state)
+                       (gptel-agent--file-content-hash p)))))))
+
+(ert-deftest gptel-agent-tools-ledger-accepts-conversation-evidence ()
+  "A Read visible in the chat licenses an Edit in a LATER request.
+
+The request ledger is fresh each `gptel-send'; without this the model is
+refused an edit to a file whose contents are still in front of it."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (read-call (list :name "Read" :args `(:path ,p))))
+      ;; Request 1: a Read, which stamps its call.
+      (let ((gptel--current-tool-call read-call)
+            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+        (gptel-agent-tools-tests--call "Read" p))
+      ;; gptel renders that call into the chat buffer.
+      (with-temp-buffer
+        (gptel-agent-tools-tests--render-call read-call "1\thello")
+        ;; Request 2: a FRESH ledger, as a new send gets.
+        (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+              (gptel--current-tool-call (list :name "Edit" :args nil)))
+          (gptel-agent-tools-tests--call "Edit" p "hello" "bye")))
+      (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-conversation-evidence-goes-stale ()
+  "Conversation evidence is a hash, not a permission: it still expires.
+An out-of-band change after the visible Read is refused as stale."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (read-call (list :name "Read" :args `(:path ,p))))
+      (let ((gptel--current-tool-call read-call)
+            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+        (gptel-agent-tools-tests--call "Read" p))
+      (gptel-agent-tools-tests--write "a.txt" "changed\n")
+      (with-temp-buffer
+        (gptel-agent-tools-tests--render-call read-call "1\thello")
+        (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+              (gptel--current-tool-call (list :name "Edit" :args nil)))
+          (let ((err (should-error
+                      (gptel-agent-tools-tests--call "Edit" p "changed" "bye"))))
+            (should (string-match-p "changed on disk" (cadr err)))))))))
+
+(ert-deftest gptel-agent-tools-ledger-rewind-removes-the-evidence ()
+  "Editing the Read out of the chat withdraws its licence.
+
+This is the property that makes the chat buffer the right store: gptel
+has no session, and a rewound or edited-away exchange is one the model
+can no longer see, so the guard must stop honouring it.
+
+NOT evidence on its own -- it asserts a refusal, which is also what a
+guard that never reads the conversation at all produces (measured: it
+stays green with the `:meta' write broken).  Its pair,
+`...-accepts-conversation-evidence', is what shows the walk works;
+together they say evidence is found when present and only when present."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (read-call (list :name "Read" :args `(:path ,p))))
+      (let ((gptel--current-tool-call read-call)
+            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+        (gptel-agent-tools-tests--call "Read" p))
+      (with-temp-buffer
+        (gptel-agent-tools-tests--render-call read-call "1\thello")
+        (erase-buffer)                  ;the rewind
+        (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+              (gptel--current-tool-call (list :name "Edit" :args nil)))
+          (let ((err (should-error
+                      (gptel-agent-tools-tests--call "Edit" p "hello" "bye"))))
+            (should (string-match-p "has not been read" (cadr err)))))))))
+
+(ert-deftest gptel-agent-tools-ledger-subagent-ignores-the-parents-chat ()
+  "A sub-agent gets no licence from evidence its own model never saw.
+
+Its calls are not rendered into any buffer, but it runs tool calls in the
+PARENT's chat buffer -- so an unscoped walk would hand it the parent's
+reads and let it edit a file blind."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (read-call (list :name "Read" :args `(:path ,p))))
+      (let ((gptel--current-tool-call read-call)
+            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+        (gptel-agent-tools-tests--call "Read" p))
+      (with-temp-buffer
+        (gptel-agent-tools-tests--render-call read-call "1\thello")
+        (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+               (gptel--current-tool-call (list :name "Edit" :args nil))
+               (edit (gptel-tool-function
+                      (gptel-agent--contextualize-tool
+                       (gptel-get-tool "Edit") 'subagent))))
+          (let ((err (should-error (funcall edit p "hello" "bye"))))
+            (should (string-match-p "has not been read" (cadr err))))
+          ;; ...and the same call from the top-level agent is allowed,
+          ;; so the refusal above is the sub-agent scoping and not a
+          ;; broken walk.
+          (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
+          (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))))
+
+(ert-deftest gptel-agent-tools-ledger-no-chat-buffer-still-refuses ()
+  "With no conversation to consult, an unread file is still refused.
+The cross-request half degrades to today's behaviour rather than to a
+hole -- a caller applying tool calls from some other buffer finds no
+evidence and the guard fails closed."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (gptel--current-tool-call nil)
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (with-temp-buffer
+        (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye"))))))
+
 (ert-deftest gptel-agent-tools-ledger-async-tool-fails-closed ()
   "A ledgered tool that is async is refused, not silently unguarded.
 
