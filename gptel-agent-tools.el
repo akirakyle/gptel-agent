@@ -187,29 +187,43 @@ function."
   :type '(choice (const :tag "Run tool bodies locally" nil) function)
   :group 'gptel-agent)
 
-(defcustom gptel-agent-file-contents-function nil
-  "Function returning a file's contents for host-side presentation.
+(defcustom gptel-agent-file-query-function nil
+  "Function answering questions about a file where the tools run.
 
-When nil (the default), the confirmation previews read files in this
-Emacs, as they always have.
+When nil (the default), these questions are answered by reading this
+Emacs's own filesystem, as they always have.
 
-Previews are the one place a tool's file is read OUTSIDE the tool call:
-they render in the chat buffer, before confirmation, and so are not
-reached by `gptel-agent-execution-context-function' -- that binds
-`default-directory' inside the tool's own function.  A preview reading
-locally therefore reads THIS machine at whatever path the model asked
-for, even when the call it is previewing will run somewhere else
-entirely.  Setting this function closes that gap by sending the read
-wherever the tool itself will run, which also makes the preview show
-the file that will actually be edited rather than a same-named local
-one.
+Two things ask about a file from OUTSIDE the tool body, and so are not
+reached by `gptel-agent-execution-context-function' (which binds
+`default-directory' inside the tool's own function) or by
+`gptel-agent-tool-dispatch-function' (which marshals the body itself):
 
-It is called with PATH.  Return nil to decline, and the file is read
-locally as usual.  To own the read, return a cons cell (handled
-. CONTENTS): CONTENTS is the file's text, or nil if it cannot be read
-there.
+- confirmation previews, which render in the chat buffer before the
+  call runs;
+- the read-before-write ledger, which must hash the file the call is
+  about before and after that call.
 
-This is the presentation-side counterpart of
+Both would otherwise consult THIS machine at whatever path the model
+named, even when the call they concern runs somewhere else entirely --
+so the preview would show a same-named local file, and the ledger would
+guard one.  Setting this function sends both questions wherever the
+tool itself runs.
+
+It is called with OP and PATH.  Return nil to decline, and the question
+is answered locally as usual.  To own it, return a cons cell (handled
+. VALUE).  OP is one of:
+
+  `contents'  VALUE is the file's text, or nil if it cannot be read.
+  `facts'     VALUE is a plist (:exists BOOL :regular BOOL :truename
+              STRING :hash STRING-or-nil), where :hash is a content
+              hash by the same recipe as
+              `gptel-agent--file-content-hash'.
+
+Answer every OP: a decline is \"read this machine instead\", which for
+the ledger means guarding the wrong file rather than falling back to
+something safe.
+
+This is the out-of-body counterpart of
 `gptel-agent-tool-dispatch-function'."
   :type '(choice (const :tag "Read files locally" nil) function)
   :group 'gptel-agent)
@@ -800,10 +814,26 @@ diagnostics."
 ;; Guards `Write'/`Edit'/`Insert' against clobbering a file the agent never
 ;; read, or that changed on disk since it was last read.  The ledger maps a
 ;; file's truename to a content hash, captured on `Read' and on successful
-;; writes, and lives in the per-request FSM info (exposed to these tools via the
-;; `gptel--current-tool-ledger' dynamic variable bound by gptel-core).  When no
-;; ledger is bound (e.g. the tool is called outside a request) the guard is a
-;; no-op, so direct/standalone use is unaffected.
+;; writes, and lives in the per-request FSM info (exposed via the
+;; `gptel--current-tool-ledger' dynamic variable bound by gptel-core).
+;;
+;; It is applied at the DISPATCH layer -- by the wrapper
+;; `gptel-agent--contextualize-tool' installs on the per-request tool copy --
+;; and not inside the tool bodies.  The ledger is a policy about a CALL: which
+;; tool, which arguments, did it succeed.  A body knows none of that about
+;; itself, and (since a body may run out of process, see
+;; `gptel-agent-tool-dispatch-function') is not even guaranteed to run where
+;; the ledger lives.  Applying it once, around the call, is what keeps a
+;; single implementation covering both cases; the file facts it needs travel
+;; through `gptel-agent-file-query-function'.
+;;
+;; So the guard rides the wrapper, exactly as execution-context confinement
+;; does, and covers what the wrapper covers: the agent presets and the
+;; sub-agent dispatch, which is every path that assembles these tools for a
+;; request.  A tool reached some other way -- `gptel-tools' set to raw
+;; registry structs by hand, or a body called directly -- is unwrapped and
+;; therefore unguarded, as it is also unconfined.  With no ledger bound the
+;; guard is a no-op either way, so direct/standalone use is unaffected.
 (defvar gptel--current-tool-ledger)
 
 (defun gptel-agent--file-content-hash (path)
@@ -813,6 +843,26 @@ diagnostics."
       (insert-file-contents-literally path)
       (secure-hash 'sha256 (current-buffer)))))
 
+(defun gptel-agent--file-query (op path)
+  "Answer OP about PATH, where the tool call for it runs.
+
+Routes through `gptel-agent-file-query-function' when one is set; see
+that variable for OP and the shape of each answer."
+  (if-let* ((handled (and gptel-agent-file-query-function
+                          (funcall gptel-agent-file-query-function op path))))
+      (cdr handled)
+    (pcase op
+      ('contents (and (file-readable-p path)
+                      (file-regular-p path)
+                      (with-temp-buffer
+                        (insert-file-contents path)
+                        (buffer-string))))
+      ('facts (list :exists (and (file-exists-p path) t)
+                    :regular (and (file-regular-p path) t)
+                    :truename (file-truename path)
+                    :hash (gptel-agent--file-content-hash path)))
+      (_ (error "gptel-agent: unknown file query `%S'" op)))))
+
 (defconst gptel-agent-tool-ledger-alist
   '(("Read"   nil t)
     ("Edit"   t   t)
@@ -820,17 +870,12 @@ diagnostics."
     ("Write"  t   t))
   "Tools that consult the read ledger, as (NAME CHECK-P NOTE-P).
 
-Together with `gptel-agent-tool-ledger-path' this is the single
-description of which calls the ledger governs and which file each one
-governs.  It exists because the ledger cannot always run where the tool
-body does: `gptel--current-tool-ledger' is per-request state in this
-Emacs, so a dispatcher that runs bodies out of process (see
-`gptel-agent-tool-dispatch-function') has to apply the ledger itself,
-around the marshalled call.  Anything that worked that out
-independently would be a second copy of this mapping, free to fall out
-of step with the bodies below and to stop governing a tool in complete
-silence -- a ledger that governs nothing looks exactly like one that
-finds nothing wrong.")
+Together with `gptel-agent-tool-ledger-path' this describes which calls
+the ledger governs and which file each one governs.  It is consulted by
+the wrapper `gptel-agent--contextualize-tool' installs, which applies
+the ledger around the call -- so this is the only description of the
+policy there is, and adding a tool here is all it takes to bring it
+under the guard.")
 
 (defun gptel-agent-tool-ledger-ops (name)
   "Return (CHECK-P . NOTE-P) for tool NAME, or nil if it has no ledger."
@@ -841,11 +886,10 @@ finds nothing wrong.")
   "Return the file tool NAME's ledger governs when called with ARG-VALUES.
 
 Nil when NAME keeps no ledger or its arguments do not name a file.
-These expressions are the ones the tool bodies use; the suite pins that
-correspondence for every entry in `gptel-agent-tool-ledger-alist', so a
-body that changes how it names its file fails a test instead of quietly
-losing its guard.  Note \"Write\"'s JOINED name: FILENAME may itself be
-absolute, in which case PATH is ignored entirely."
+Rebases exactly as the bodies do, and so must be called in the same
+`default-directory' the call will run in.  Note \"Write\"'s JOINED
+name: FILENAME may itself be absolute, in which case PATH is ignored
+entirely."
   (pcase name
     ((or "Read" "Edit" "Insert")
      (and (stringp (nth 0 arg-values))
@@ -855,37 +899,66 @@ absolute, in which case PATH is ignored entirely."
           (gptel-agent--rebase-path
            (expand-file-name (nth 1 arg-values) (nth 0 arg-values)))))))
 
-(defun gptel-agent--ledger-note (path)
-  "Record PATH's truename and current content hash in the read ledger.
-Called after a `Read' or a successful write.  No-op without a ledger or
-for non-regular files."
-  (when (and (boundp 'gptel--current-tool-ledger)
-             gptel--current-tool-ledger
-             (file-regular-p path))
-    (puthash (file-truename path)
-             (gptel-agent--file-content-hash path)
-             gptel--current-tool-ledger)))
+(defun gptel-agent--ledger-note (ledger path)
+  "Record PATH's truename and current content hash in LEDGER.
+Called after a `Read' or a successful write.  No-op for a file that is
+not a hashable regular file."
+  (let ((facts (gptel-agent--file-query 'facts path)))
+    (when (and (plist-get facts :regular) (plist-get facts :hash))
+      (puthash (plist-get facts :truename) (plist-get facts :hash) ledger))))
 
-(defun gptel-agent--ledger-check (path)
-  "Signal an error if PATH may not be safely modified.
+(defun gptel-agent--ledger-check (ledger path)
+  "Signal an error if PATH may not be safely modified, per LEDGER.
 
 Refuses to modify an existing regular file that was not read in this
-context, or whose on-disk content changed since it was last read or
-written.  A brand-new file (does not yet exist) and the no-ledger case are
-always allowed."
-  (when (and (boundp 'gptel--current-tool-ledger)
-             gptel--current-tool-ledger
-             (file-exists-p path)
-             (file-regular-p path))
-    (let* ((key (file-truename path))
-           (recorded (gethash key gptel--current-tool-ledger 'absent)))
-      (cond
-       ((eq recorded 'absent)
-        (error "Error: Refusing to modify %s: it has not been read in this \
+context, or whose content changed since it was last read or written.  A
+brand-new file (one that does not yet exist) is always allowed."
+  (let ((facts (gptel-agent--file-query 'facts path)))
+    (when (and (plist-get facts :exists) (plist-get facts :regular))
+      (let ((recorded (gethash (plist-get facts :truename) ledger 'absent)))
+        (cond
+         ((eq recorded 'absent)
+          (error "Error: Refusing to modify %s: it has not been read in this \
 context.  Use the Read tool on it first so you edit its current contents" path))
-       ((not (equal recorded (gptel-agent--file-content-hash path)))
-        (error "Error: Refusing to modify %s: it changed on disk since you last \
-read it.  Read it again before editing" path))))))
+         ((not (equal recorded (plist-get facts :hash)))
+          (error "Error: Refusing to modify %s: it changed on disk since you \
+last read it.  Read it again before editing" path)))))))
+
+(defun gptel-agent--ledger-apply (tool args thunk)
+  "Call THUNK, the tool call for TOOL with ARGS, under the read ledger.
+
+Check before, note after, for the tools and the file named by
+`gptel-agent-tool-ledger-alist' / `gptel-agent-tool-ledger-path'.  THUNK
+signalling propagates without a note, which is what makes the note mean
+\"this call succeeded\".
+
+Reads `gptel--current-tool-ledger' once, here, and holds the table
+itself: this runs inside the binding gptel-core puts around the apply,
+whether the call then runs locally or is marshalled elsewhere, and
+capturing the table (rather than closing over one at wrap time) is what
+gives a tool copy registered once the CURRENT request's ledger."
+  (let ((ledger (and (boundp 'gptel--current-tool-ledger)
+                     gptel--current-tool-ledger))
+        (ops (gptel-agent-tool-ledger-ops (gptel-tool-name tool))))
+    (if (not (and ledger ops))
+        (funcall thunk)
+      (when (gptel-tool-async tool)
+        ;; No such tool exists today.  Fail closed rather than silently
+        ;; running it unguarded: an async call reports through its
+        ;; callback, so "did it succeed" -- the whole meaning of the note
+        ;; below -- is not this function's return value.  Guarding one
+        ;; means wrapping that callback, and deciding what a failed async
+        ;; write should record.
+        (error "gptel-agent: tool %s keeps a read ledger but is async"
+               (gptel-tool-name tool)))
+      (if-let* ((path (gptel-agent-tool-ledger-path
+                       (gptel-tool-name tool) args)))
+          (progn
+            (when (car ops) (gptel-agent--ledger-check ledger path))
+            (let ((result (funcall thunk)))
+              (when (cdr ops) (gptel-agent--ledger-note ledger path))
+              result))
+        (funcall thunk)))))
 
 ;;; Execution context (tool-call confinement)
 ;; When `gptel-agent-execution-context-function' is set, every confinable
@@ -911,7 +984,9 @@ buffer; falls back to `default-directory' when it is unset or declines."
   "Return TOOL, or a copy of it that runs in the execution context.
 
 The copy's function binds `default-directory' to the value of
-`gptel-agent--execution-context' and then calls TOOL's real function.
+`gptel-agent--execution-context', applies the read-before-write ledger
+ (`gptel-agent--ledger-apply') around the call, and then calls TOOL's
+real function.
 The context function is consulted per call, in the chat buffer the call
 dispatches from, so wrapped copies can be registered in a preset ahead
 of time: with no context function configured the wrapper is inert, and
@@ -929,16 +1004,24 @@ initiation."
       (setf (gptel-tool-function copy)
             (lambda (&rest args)
               (let ((default-directory (gptel-agent--execution-context)))
-                ;; A dispatcher may take the whole call (see
-                ;; `gptel-agent-tool-dispatch-function'); the cons
-                ;; wrapping distinguishes "handled, result is nil"
-                ;; from "declined".
-                (if-let* ((handled
-                           (and gptel-agent-tool-dispatch-function
-                                (funcall gptel-agent-tool-dispatch-function
-                                         tool args))))
-                    (cdr handled)
-                  (apply fn args)))))
+                ;; Read-before-write guard around the whole call, inside
+                ;; the context binding it resolves paths against.  It
+                ;; wraps the dispatch below rather than sitting in the
+                ;; bodies: the call is what it governs, and the body may
+                ;; not run in this Emacs at all.
+                (gptel-agent--ledger-apply
+                 tool args
+                 (lambda ()
+                   ;; A dispatcher may take the whole call (see
+                   ;; `gptel-agent-tool-dispatch-function'); the cons
+                   ;; wrapping distinguishes "handled, result is nil"
+                   ;; from "declined".
+                   (if-let* ((handled
+                              (and gptel-agent-tool-dispatch-function
+                                   (funcall gptel-agent-tool-dispatch-function
+                                            tool args))))
+                       (cdr handled)
+                     (apply fn args)))))))
       copy)))
 
 (defun gptel-agent--rebase-path (path)
@@ -1057,9 +1140,6 @@ displayed by gptel)."
   (when (file-directory-p path)
     (error "Error: Edit operates on a single file, not a directory (%s)" path))
 
-  ;; Read-before-write / staleness guard (no-op outside a request).
-  (gptel-agent--ledger-check path)
-
   ;; Replace literally: delete each matched span and insert the replacement
   ;; verbatim.  `replace-match' would interpret backslash sequences (\\N, \\&,
   ;; \\\\) in NEW-STR and silently corrupt regex/LaTeX/escape content.  Point
@@ -1083,7 +1163,6 @@ displayed by gptel)."
                 (error "Error: Could not find old_str \"%s\" in file %s"
                        (truncate-string-to-width old-str 20) path)
               (write-region nil nil path)
-              (gptel-agent--ledger-note path)
               (format "Successfully replaced %d occurrence(s) of %s with %s"
                       count
                       (truncate-string-to-width old-str 20 nil nil t)
@@ -1095,7 +1174,6 @@ displayed by gptel)."
 set `replace_all' to replace every match")
               (replace-here)
               (write-region nil nil path)
-              (gptel-agent--ledger-note path)
               (format "Successfully replaced %s (truncated) with %s (truncated)"
                       (truncate-string-to-width old-str 20 nil nil t)
                       (truncate-string-to-width new-str 20 nil nil t)))
@@ -1105,14 +1183,9 @@ set `replace_all' to replace every match")
 (defun gptel-agent--preview-file-contents (path)
   "Return PATH's contents for a preview, or nil if it cannot be read.
 
-Routes through `gptel-agent-file-contents-function' when one is set, so
-the preview reads the file where the tool call will run instead of
-reading this machine at the same name."
-  (if-let* ((handled (and gptel-agent-file-contents-function
-                          (funcall gptel-agent-file-contents-function path))))
-      (cdr handled)
-    (and (file-readable-p path)
-         (with-temp-buffer (insert-file-contents path) (buffer-string)))))
+Reads through `gptel-agent--file-query', so the preview shows the file
+where the tool call will run rather than this machine at the same name."
+  (gptel-agent--file-query 'contents path))
 
 (defun gptel-agent--insert-in-file-preview-setup (arg-values _info)
   "Preview setup for Insert.
@@ -1175,13 +1248,6 @@ LINE-NUMBER conventions:
   (when (file-directory-p path)
     (error "Error: Cannot insert into directory %s" path))
 
-  ;; Read-before-write / staleness guard, as for `Edit' and `Write'.  Insert
-  ;; is a write path too: without the check it can clobber a file the agent
-  ;; never read, and without the note below it would leave the ledger holding
-  ;; the pre-insert hash, so the next `Edit' on this file would be refused as
-  ;; "changed on disk" over a change the agent made itself.
-  (gptel-agent--ledger-check path)
-
   (with-temp-buffer
     (insert-file-contents path)
 
@@ -1200,7 +1266,6 @@ LINE-NUMBER conventions:
 
     ;; Write the modified content back to the file
     (write-region nil nil path)
-    (gptel-agent--ledger-note path)
 
     (format "Successfully inserted text at line %d in %s" line-number path)))
 
@@ -1240,14 +1305,10 @@ PATH, FILENAME, and CONTENT must all be strings."
   ;; case `expand-file-name' ignores PATH entirely -- rebasing only PATH
   ;; (as this code once did) left that escape open.
   (let ((full-path (gptel-agent--rebase-path (expand-file-name filename path))))
-    ;; Read-before-overwrite / staleness guard (no-op outside a request, and
-    ;; for a brand-new file).
-    (gptel-agent--ledger-check full-path)
     (condition-case errdata
         (with-temp-buffer
           (insert content)
           (write-file full-path)
-          (gptel-agent--ledger-note full-path)
           (format "Created file %s in %s" filename path))
       (error "Error: Could not write file %s:\n%S" path errdata))))
 
@@ -1384,7 +1445,6 @@ part of the file's contents."
                  gptel-agent-read-file-size-threshold)
         (with-temp-buffer
           (insert-file-contents filename)
-          (gptel-agent--ledger-note filename)
           (gptel-agent--number-lines (buffer-string) 1)))
     ;; Normalize a partial range: missing start means line 1, missing end
     ;; means "to end of file" (a huge end-line makes the loop below read to
@@ -1427,7 +1487,6 @@ part of the file's contents."
                  filename nil byte-offset (+ byte-offset chunk-size))
                 (setq byte-offset (+ byte-offset chunk-size))))))
 
-        (gptel-agent--ledger-note filename)
         (gptel-agent--number-lines (buffer-string) first-line)))))
 
 (defun gptel-agent--grep (regex path &optional glob context-lines)

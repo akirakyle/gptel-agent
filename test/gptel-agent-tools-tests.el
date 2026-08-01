@@ -316,34 +316,50 @@ event loop (and any due timers) until the callback fires or MAX-SECS
         (should-not (string-match-p "No matches found" out))))))
 
 ;;;; Issue #5 — read-before-write ledger
+;;
+;; The ledger is applied at the dispatch layer -- by the wrapper
+;; `gptel-agent--contextualize-tool' installs on the per-request tool copy
+;; -- so these drive the WRAPPED tool.  Calling a body directly (as every
+;; other suite here does) exercises the file operation and nothing else,
+;; which is the point: the bodies hold no copy of the policy.
+
+(defun gptel-agent-tools-tests--call (name &rest args)
+  "Call tool NAME with ARGS the way a request does.
+
+Through the copy `gptel-agent--contextualize-tool' makes, which is what
+`gptel--handle-tool-use' resolves and applies -- and where the read
+ledger lives."
+  (apply (gptel-tool-function
+          (gptel-agent--contextualize-tool (gptel-get-tool name)))
+         args))
 
 (ert-deftest gptel-agent-tools-ledger-edit-unread-refused ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (should-error (gptel-agent--edit-files p "hello" "bye")))))
+      (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye")))))
 
 (ert-deftest gptel-agent-tools-ledger-read-then-edit-ok ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (gptel-agent--read-file-lines p nil nil)
-      (gptel-agent--edit-files p "hello" "bye")
+      (gptel-agent-tools-tests--call "Read" p)
+      (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
       (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
 
 (ert-deftest gptel-agent-tools-ledger-stale-refused ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (gptel-agent--read-file-lines p nil nil)
+      (gptel-agent-tools-tests--call "Read" p)
       ;; Simulate an external change after the read.
       (gptel-agent-tools-tests--write "a.txt" "changed\n")
-      (should-error (gptel-agent--edit-files p "changed" "bye")))))
+      (should-error (gptel-agent-tools-tests--call "Edit" p "changed" "bye")))))
 
 (ert-deftest gptel-agent-tools-ledger-write-new-allowed ()
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
-      (gptel-agent--write-file dir "new.txt" "data\n")
+      (gptel-agent-tools-tests--call "Write" dir "new.txt" "data\n")
       (should (equal (gptel-agent-tools-tests--slurp (expand-file-name "new.txt" dir))
                      "data\n")))))
 
@@ -351,14 +367,15 @@ event loop (and any due timers) until the callback fires or MAX-SECS
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
       (gptel-agent-tools-tests--write "exist.txt" "old")
-      (should-error (gptel-agent--write-file dir "exist.txt" "new")))))
+      (should-error (gptel-agent-tools-tests--call "Write" dir "exist.txt" "new")))))
 
 (ert-deftest gptel-agent-tools-ledger-edit-after-write-ok ()
   ;; A successful write records the file, so a following edit doesn't re-trigger.
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
-      (gptel-agent--write-file dir "f.txt" "alpha\n")
-      (gptel-agent--edit-files (expand-file-name "f.txt" dir) "alpha" "beta")
+      (gptel-agent-tools-tests--call "Write" dir "f.txt" "alpha\n")
+      (gptel-agent-tools-tests--call
+       "Edit" (expand-file-name "f.txt" dir) "alpha" "beta")
       (should (equal (gptel-agent-tools-tests--slurp (expand-file-name "f.txt" dir))
                      "beta\n")))))
 
@@ -366,7 +383,7 @@ event loop (and any due timers) until the callback fires or MAX-SECS
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (should-error (gptel-agent--insert-in-file p -1 "bye\n"))
+      (should-error (gptel-agent-tools-tests--call "Insert" p -1 "bye\n"))
       ;; Refused before the file was touched.
       (should (equal (gptel-agent-tools-tests--slurp p) "hello\n")))))
 
@@ -374,8 +391,8 @@ event loop (and any due timers) until the callback fires or MAX-SECS
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (gptel-agent--read-file-lines p nil nil)
-      (gptel-agent--insert-in-file p -1 "bye\n")
+      (gptel-agent-tools-tests--call "Read" p)
+      (gptel-agent-tools-tests--call "Insert" p -1 "bye\n")
       (should (equal (gptel-agent-tools-tests--slurp p) "hello\nbye\n")))))
 
 (ert-deftest gptel-agent-tools-ledger-edit-after-insert-ok ()
@@ -385,9 +402,9 @@ event loop (and any due timers) until the callback fires or MAX-SECS
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (gptel-agent--read-file-lines p nil nil)
-      (gptel-agent--insert-in-file p -1 "bye\n")
-      (gptel-agent--edit-files p "bye" "ciao")
+      (gptel-agent-tools-tests--call "Read" p)
+      (gptel-agent-tools-tests--call "Insert" p -1 "bye\n")
+      (gptel-agent-tools-tests--call "Edit" p "bye" "ciao")
       (should (equal (gptel-agent-tools-tests--slurp p) "hello\nciao\n")))))
 
 (ert-deftest gptel-agent-tools-ledger-insert-disabled-no-gating ()
@@ -395,7 +412,7 @@ event loop (and any due timers) until the callback fires or MAX-SECS
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger nil)
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (gptel-agent--insert-in-file p -1 "bye\n")
+      (gptel-agent-tools-tests--call "Insert" p -1 "bye\n")
       (should (equal (gptel-agent-tools-tests--slurp p) "hello\nbye\n")))))
 
 (ert-deftest gptel-agent-tools-ledger-disabled-no-gating ()
@@ -403,8 +420,87 @@ event loop (and any due timers) until the callback fires or MAX-SECS
   (gptel-agent-tools-tests--in-temp-dir
     (let ((gptel--current-tool-ledger nil)
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (gptel-agent--edit-files p "hello" "bye")
+      (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
       (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-bodies-are-ungated ()
+  "The bodies hold no guard of their own.
+
+The whole point of applying the ledger at the dispatch layer: a body is
+a file operation, and the policy about the CALL lives in exactly one
+place above it.  A body that grew its own check would make this fail
+and would be a second implementation again."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+      (gptel-agent--edit-files p "hello" "bye")
+      (should (equal (gptel-agent-tools-tests--slurp p) "bye\n"))
+      (should (zerop (hash-table-count gptel--current-tool-ledger))))))
+
+(ert-deftest gptel-agent-tools-ledger-covers-a-dispatched-call ()
+  "The guard governs a call whose body runs somewhere else.
+
+This is what the dispatch layer buys: a runner that marshals bodies out
+of process (`gptel-agent-tool-dispatch-function') is covered by the same
+one implementation, with no mirror of the policy on its side.  The
+refusal also lands BEFORE the call is marshalled anywhere."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+           (p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (dispatched 0)
+           (gptel-agent-tool-dispatch-function
+            (lambda (tool args)          ;stand in for an out-of-process runner
+              (cl-incf dispatched)
+              (cons 'handled (apply (gptel-tool-function tool) args)))))
+      (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye"))
+      (should (zerop dispatched))
+      (gptel-agent-tools-tests--call "Read" p)
+      (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
+      (should (= dispatched 2))
+      (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
+
+(ert-deftest gptel-agent-tools-ledger-facts-come-from-the-query-seam ()
+  "Ledger facts come from `gptel-agent-file-query-function' when set.
+
+The file a call is about need not be on this machine, so exists/regular/
+truename/hash must be answerable where the call runs.  Here the seam
+reports a file this Emacs does not have, and the ledger follows it --
+key, staleness and all -- without consulting the local disk."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+           (p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (facts '(:exists t :regular t :truename "/elsewhere/a.txt" :hash "H1"))
+           (gptel-agent-file-query-function
+            (lambda (op _path)
+              (when (eq op 'facts) (cons 'handled facts)))))
+      (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye"))
+      (gptel-agent-tools-tests--call "Read" p)
+      (should (equal (gethash "/elsewhere/a.txt" gptel--current-tool-ledger) "H1"))
+      (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
+      (should (equal (gptel-agent-tools-tests--slurp p) "bye\n"))
+      ;; The seam now reports a different content hash: stale, refused,
+      ;; even though the local file is untouched since the last write.
+      (setq facts (plist-put (copy-sequence facts) :hash "H2"))
+      (let ((err (should-error (gptel-agent-tools-tests--call "Edit" p "bye" "ciao"))))
+        (should (string-match-p "changed on disk" (cadr err)))))))
+
+(ert-deftest gptel-agent-tools-ledger-async-tool-fails-closed ()
+  "A ledgered tool that is async is refused, not silently unguarded.
+
+No such tool exists; if one is added, \"did this call succeed\" stops
+being the wrapper's return value and the note has to move into the
+callback.  Failing loudly is what keeps that from being discovered as a
+guard that quietly governs nothing."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+           (p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (tool (gptel--copy-tool (gptel-get-tool "Read"))))
+      (setf (gptel-tool-async tool) t)
+      (let ((err (should-error
+                  (funcall (gptel-tool-function
+                            (gptel-agent--contextualize-tool tool))
+                           #'ignore p))))
+        (should (string-match-p "async" (cadr err)))))))
 
 ;;;; Issue #4 — Agent delegation enum narrowing
 
@@ -894,74 +990,12 @@ event loop (and any due timers) until the callback fires or MAX-SECS
     (should (string-match-p "eval dispatch failed" replied))
     (should (string-match-p "daemon down" replied))))
 
-;;;; Ledger description vs the bodies
-;;
-;; `gptel-agent-tool-ledger-alist' / `-path' exist so an out-of-process
-;; runner can apply the ledger without recomputing any of it (the host
-;; half of the workspace-confinement runner used to carry its own copy,
-;; which is exactly the thing that can silently stop governing a tool).
-;; That only holds while the description agrees with what the bodies
-;; actually do, so pin both directions: every described tool names the
-;; file its body ledgers, and no body ledgers a file without being
-;; described.
-
-(defun gptel-agent-tools-tests--observed-ledger-path (thunk)
-  "Return the path THUNK's tool body passes to the ledger, if any."
-  (let (seen)
-    (cl-letf (((symbol-function 'gptel-agent--ledger-check)
-               (lambda (p) (setq seen (or seen p))))
-              ((symbol-function 'gptel-agent--ledger-note)
-               (lambda (p) (setq seen (or seen p)))))
-      (ignore-errors (funcall thunk)))
-    seen))
-
-(ert-deftest gptel-agent-tools-ledger-path-matches-the-bodies ()
-  "Each described tool names the same file its body ledgers."
-  (gptel-agent-tools-tests--in-temp-dir
-    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
-           (cases
-            `(("Read"   (,p nil nil)      ,(lambda () (gptel-agent--read-file-lines p nil nil)))
-              ("Edit"   (,p "hello" "bye") ,(lambda () (gptel-agent--edit-files p "hello" "bye")))
-              ("Insert" (,p 0 "x")         ,(lambda () (gptel-agent--insert-in-file p 0 "x")))
-              ("Write"  (,dir "a.txt" "z") ,(lambda () (gptel-agent--write-file dir "a.txt" "z"))))))
-      (pcase-dolist (`(,name ,args ,thunk) cases)
-        (let ((observed (gptel-agent-tools-tests--observed-ledger-path thunk))
-              (described (gptel-agent-tool-ledger-path name args)))
-          (should observed)             ;the body really does ledger
-          (should (equal (file-truename described)
-                         (file-truename observed))))))))
-
-(ert-deftest gptel-agent-tools-ledger-alist-covers-every-body ()
-  "No tool body consults the ledger without being described.
-
-Scans the source for the ledger call sites and maps each to its
-enclosing function, so a newly ledgered tool that nobody added to
-`gptel-agent-tool-ledger-alist' fails here rather than losing its guard
-wherever the ledger runs out of process."
-  (let ((src (locate-library "gptel-agent-tools.el"))
-        (found '()))
-    (should src)
-    (with-temp-buffer
-      (insert-file-contents src)
-      (goto-char (point-min))
-      (let (current)
-        (while (not (eobp))
-          (cond
-           ((looking-at "^(defun \\([^ \n]+\\)") (setq current (match-string 1)))
-           ((and current
-                 (looking-at ".*(gptel-agent--ledger-\\(check\\|note\\) ")
-                 ;; Skip the definitions themselves and the accessor.
-                 (not (string-prefix-p "gptel-agent--ledger-" current)))
-            (cl-pushnew current found :test #'equal)))
-          (forward-line 1))))
-    (should (equal (sort found #'string<)
-                   '("gptel-agent--edit-files"
-                     "gptel-agent--insert-in-file"
-                     "gptel-agent--read-file-lines"
-                     "gptel-agent--write-file")))
-    ;; ...and each of those is a tool the alist describes.
-    (should (equal (sort (mapcar #'car gptel-agent-tool-ledger-alist) #'string<)
-                   '("Edit" "Insert" "Read" "Write")))))
+;; The two tests that used to sit here pinned `gptel-agent-tool-ledger-alist'
+;; / `-path' against the bodies' own ledger calls, because an out-of-process
+;; runner had to re-derive the policy and the two encodings could drift apart
+;; in silence.  The wrapper is now the only place the ledger is applied, so
+;; there is no second encoding to pin: the alist does not describe what the
+;; bodies do, it is what happens.
 
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here
