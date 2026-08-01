@@ -814,8 +814,8 @@ diagnostics."
 ;; Guards `Write'/`Edit'/`Insert' against clobbering a file the agent never
 ;; read, or that changed on disk since it was last read.  The ledger maps a
 ;; file's truename to a content hash, captured on `Read' and on successful
-;; writes, and lives in the per-request FSM info (exposed via the
-;; `gptel--current-tool-ledger' dynamic variable bound by gptel-core).
+;; writes, and lives in the per-request FSM info (exposed as the :ledger of
+;; `gptel--tool-call-context', the per-call context bound by gptel-core).
 ;;
 ;; It is applied at the DISPATCH layer -- by the wrapper
 ;; `gptel-agent--contextualize-tool' installs on the per-request tool copy --
@@ -834,8 +834,7 @@ diagnostics."
 ;; registry structs by hand, or a body called directly -- is unwrapped and
 ;; therefore unguarded, as it is also unconfined.  With no ledger bound the
 ;; guard is a no-op either way, so direct/standalone use is unaffected.
-(defvar gptel--current-tool-ledger)
-(defvar gptel--current-tool-call)
+(defvar gptel--tool-call-context)
 
 (defun gptel-agent--file-content-hash (path)
   "Return a content hash of regular file PATH, or nil if not hashable."
@@ -914,19 +913,20 @@ the synchronous calls the ledger governs.")
 (defun gptel-agent--ledger-stamp (truename hash)
   "Record TRUENAME's HASH on the tool call currently being applied.
 
-Storage is `:meta' on gptel's own tool-call plist, which gptel prints
-into the chat buffer and reads back on later requests -- so the evidence
-lives exactly as long as the call that produced it is visible in the
-conversation, and rewinding or editing that call away takes it with
-them.  A no-op outside a tool call, and wherever gptel is not carrying
-one (a body invoked directly), which costs only the cross-request half
-of the guard."
-  (when (and gptel--current-tool-call truename hash)
+Storage is `:meta' on gptel's own tool-call plist, reached as the :call
+of `gptel--tool-call-context'.  gptel prints it into the chat buffer and
+reads it back on later requests -- so the evidence lives exactly as long
+as the call that produced it is visible in the conversation, and
+rewinding or editing that call away takes it with them.  A no-op outside
+a tool call, and wherever gptel is not carrying one (a body invoked
+directly), which costs only the cross-request half of the guard."
+  (when-let* (((and truename hash))
+              (call (and (boundp 'gptel--tool-call-context)
+                         (plist-get gptel--tool-call-context :call))))
     ;; `plist-put' on a non-nil plist mutates in place, so this reaches
     ;; every holder of the call -- including the display code that will
     ;; print it.
-    (plist-put gptel--current-tool-call :meta
-               (list :file-state (cons truename hash)))))
+    (plist-put call :meta (list :file-state (cons truename hash)))))
 
 (defun gptel-agent--ledger-block-file-state (pos)
   "Return the (TRUENAME . HASH) stamped on the tool block at POS, or nil.
@@ -964,9 +964,11 @@ any buffer, so the blocks here belong to the PARENT's conversation, and
 its own model never saw them.  Its whole life is one request anyway, so
 the request ledger already covers it.
 
-Runs in the buffer the call is being applied from, which for a chat
-request is its own.  A caller that applies tool calls from some other
-buffer finds no evidence and the guard refuses -- the safe direction.
+The buffer walked is the call context's :buffer -- the conversation the
+call belongs to, per gptel, not whatever buffer happens to be current
+at apply time.  A call carrying no context (a body invoked directly, a
+caller applying tool calls by hand) names no conversation, finds no
+evidence, and the guard refuses -- the safe direction.
 
 Two things this rides on, both fail-safe.  It needs tool blocks to be
 rendered at all: with `gptel-include-tool-results' nil there are none,
@@ -976,20 +978,24 @@ and the guard is back to spanning one request.  And with that set to
 in front of the model.  That is allowed deliberately: the read did
 happen in this conversation, and eliding old results is the user's own
 context trade-off, not a change of who read what."
-  (unless gptel-agent--in-subagent-call
-    (save-excursion
-      (save-restriction
-        (widen)
-        (let ((pos (point-min)) (hash nil))
-          (while (< pos (point-max))
-            (let ((val (get-char-property pos 'gptel)))
-              (when (and (consp val) (eq (car val) 'tool))
-                (when-let* ((state (gptel-agent--ledger-block-file-state pos))
-                            ((equal (car state) truename)))
-                  ;; Keep scanning: the newest stamp wins.
-                  (setq hash (cdr state)))))
-            (setq pos (next-single-char-property-change pos 'gptel)))
-          hash)))))
+  (when-let* (((not gptel-agent--in-subagent-call))
+              (buffer (and (boundp 'gptel--tool-call-context)
+                           (plist-get gptel--tool-call-context :buffer)))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (save-excursion
+        (save-restriction
+          (widen)
+          (let ((pos (point-min)) (hash nil))
+            (while (< pos (point-max))
+              (let ((val (get-char-property pos 'gptel)))
+                (when (and (consp val) (eq (car val) 'tool))
+                  (when-let* ((state (gptel-agent--ledger-block-file-state pos))
+                              ((equal (car state) truename)))
+                    ;; Keep scanning: the newest stamp wins.
+                    (setq hash (cdr state)))))
+              (setq pos (next-single-char-property-change pos 'gptel)))
+            hash))))))
 
 (defun gptel-agent--ledger-recorded-hash (ledger truename)
   "Return the hash recorded for TRUENAME, or `absent' if there is none.
@@ -1041,13 +1047,14 @@ Check before, note after, for the tools and the file named by
 signalling propagates without a note, which is what makes the note mean
 \"this call succeeded\".
 
-Reads `gptel--current-tool-ledger' once, here, and holds the table
-itself: this runs inside the binding gptel-core puts around the apply,
-whether the call then runs locally or is marshalled elsewhere, and
-capturing the table (rather than closing over one at wrap time) is what
-gives a tool copy registered once the CURRENT request's ledger."
-  (let ((ledger (and (boundp 'gptel--current-tool-ledger)
-                     gptel--current-tool-ledger))
+Reads the :ledger of `gptel--tool-call-context' once, here, and holds
+the table itself: this runs inside the binding gptel-core puts around
+the apply, whether the call then runs locally or is marshalled
+elsewhere, and capturing the table (rather than closing over one at
+wrap time) is what gives a tool copy registered once the CURRENT
+request's ledger."
+  (let ((ledger (and (boundp 'gptel--tool-call-context)
+                     (plist-get gptel--tool-call-context :ledger)))
         (ops (gptel-agent-tool-ledger-ops (gptel-tool-name tool))))
     (if (not (and ledger ops))
         (funcall thunk)

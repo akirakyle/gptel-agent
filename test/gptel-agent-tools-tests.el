@@ -335,13 +335,13 @@ ledger lives."
 
 (ert-deftest gptel-agent-tools-ledger-edit-unread-refused ()
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye")))))
 
 (ert-deftest gptel-agent-tools-ledger-read-then-edit-ok ()
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (gptel-agent-tools-tests--call "Read" p)
       (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
@@ -349,7 +349,7 @@ ledger lives."
 
 (ert-deftest gptel-agent-tools-ledger-stale-refused ()
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (gptel-agent-tools-tests--call "Read" p)
       ;; Simulate an external change after the read.
@@ -358,21 +358,21 @@ ledger lives."
 
 (ert-deftest gptel-agent-tools-ledger-write-new-allowed ()
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal))))
       (gptel-agent-tools-tests--call "Write" dir "new.txt" "data\n")
       (should (equal (gptel-agent-tools-tests--slurp (expand-file-name "new.txt" dir))
                      "data\n")))))
 
 (ert-deftest gptel-agent-tools-ledger-write-existing-unread-refused ()
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal))))
       (gptel-agent-tools-tests--write "exist.txt" "old")
       (should-error (gptel-agent-tools-tests--call "Write" dir "exist.txt" "new")))))
 
 (ert-deftest gptel-agent-tools-ledger-edit-after-write-ok ()
   ;; A successful write records the file, so a following edit doesn't re-trigger.
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal)))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal))))
       (gptel-agent-tools-tests--call "Write" dir "f.txt" "alpha\n")
       (gptel-agent-tools-tests--call
        "Edit" (expand-file-name "f.txt" dir) "alpha" "beta")
@@ -381,7 +381,7 @@ ledger lives."
 
 (ert-deftest gptel-agent-tools-ledger-insert-unread-refused ()
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (should-error (gptel-agent-tools-tests--call "Insert" p -1 "bye\n"))
       ;; Refused before the file was touched.
@@ -389,7 +389,7 @@ ledger lives."
 
 (ert-deftest gptel-agent-tools-ledger-read-then-insert-ok ()
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (gptel-agent-tools-tests--call "Read" p)
       (gptel-agent-tools-tests--call "Insert" p -1 "bye\n")
@@ -400,7 +400,7 @@ ledger lives."
   ;; pre-insert hash behind and the next Edit is refused as "changed on disk"
   ;; over a change this agent made itself.
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (gptel-agent-tools-tests--call "Read" p)
       (gptel-agent-tools-tests--call "Insert" p -1 "bye\n")
@@ -410,7 +410,7 @@ ledger lives."
 (ert-deftest gptel-agent-tools-ledger-insert-disabled-no-gating ()
   ;; With no ledger bound, Insert is ungated like the other write tools.
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger nil)
+    (let ((gptel--tool-call-context nil)
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (gptel-agent-tools-tests--call "Insert" p -1 "bye\n")
       (should (equal (gptel-agent-tools-tests--slurp p) "hello\nbye\n")))))
@@ -418,7 +418,7 @@ ledger lives."
 (ert-deftest gptel-agent-tools-ledger-disabled-no-gating ()
   ;; With no ledger bound (direct/standalone use) the guard is inert.
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger nil)
+    (let ((gptel--tool-call-context nil)
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
       (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
@@ -431,11 +431,12 @@ a file operation, and the policy about the CALL lives in exactly one
 place above it.  A body that grew its own check would make this fail
 and would be a second implementation again."
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
-          (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
+    (let* ((ledger (make-hash-table :test 'equal))
+           (gptel--tool-call-context (list :ledger ledger))
+           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
       (gptel-agent--edit-files p "hello" "bye")
       (should (equal (gptel-agent-tools-tests--slurp p) "bye\n"))
-      (should (zerop (hash-table-count gptel--current-tool-ledger))))))
+      (should (zerop (hash-table-count ledger))))))
 
 (ert-deftest gptel-agent-tools-ledger-covers-a-dispatched-call ()
   "The guard governs a call whose body runs somewhere else.
@@ -445,7 +446,7 @@ of process (`gptel-agent-tool-dispatch-function') is covered by the same
 one implementation, with no mirror of the policy on its side.  The
 refusal also lands BEFORE the call is marshalled anywhere."
   (gptel-agent-tools-tests--in-temp-dir
-    (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let* ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
            (p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (dispatched 0)
            (gptel-agent-tool-dispatch-function
@@ -467,7 +468,8 @@ truename/hash must be answerable where the call runs.  Here the seam
 reports a file this Emacs does not have, and the ledger follows it --
 key, staleness and all -- without consulting the local disk."
   (gptel-agent-tools-tests--in-temp-dir
-    (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let* ((ledger (make-hash-table :test 'equal))
+           (gptel--tool-call-context (list :ledger ledger))
            (p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (facts '(:exists t :regular t :truename "/elsewhere/a.txt" :hash "H1"))
            (gptel-agent-file-query-function
@@ -475,7 +477,7 @@ key, staleness and all -- without consulting the local disk."
               (when (eq op 'facts) (cons 'handled facts)))))
       (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye"))
       (gptel-agent-tools-tests--call "Read" p)
-      (should (equal (gethash "/elsewhere/a.txt" gptel--current-tool-ledger) "H1"))
+      (should (equal (gethash "/elsewhere/a.txt" ledger) "H1"))
       (gptel-agent-tools-tests--call "Edit" p "hello" "bye")
       (should (equal (gptel-agent-tools-tests--slurp p) "bye\n"))
       ;; The seam now reports a different content hash: stale, refused,
@@ -512,15 +514,15 @@ format in this file would keep passing after the real one moved."
                                  (plist-put info* :tracking-marker
                                             (copy-marker (point)))))))
     (gptel--display-tool-results
-     (list (list tool (plist-get call :args) result)) info)))
+     (list (list tool (plist-get call :args) result call)) info)))
 
 (ert-deftest gptel-agent-tools-ledger-stamps-the-call ()
   "A note stamps the call, so gptel can carry it into the conversation."
   (gptel-agent-tools-tests--in-temp-dir
     (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (call (list :name "Read" :args '(:path "a.txt")))
-           (gptel--current-tool-call call)
-           (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+           (gptel--tool-call-context
+            (list :call call :ledger (make-hash-table :test 'equal))))
       (gptel-agent-tools-tests--call "Read" p)
       (let ((state (plist-get (plist-get call :meta) :file-state)))
         (should (equal (car state) (file-truename p)))
@@ -536,15 +538,18 @@ refused an edit to a file whose contents are still in front of it."
     (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (read-call (list :name "Read" :args `(:path ,p))))
       ;; Request 1: a Read, which stamps its call.
-      (let ((gptel--current-tool-call read-call)
-            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (let ((gptel--tool-call-context
+             (list :call read-call
+                   :ledger (make-hash-table :test 'equal))))
         (gptel-agent-tools-tests--call "Read" p))
       ;; gptel renders that call into the chat buffer.
       (with-temp-buffer
         (gptel-agent-tools-tests--render-call read-call "1\thello")
         ;; Request 2: a FRESH ledger, as a new send gets.
-        (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
-              (gptel--current-tool-call (list :name "Edit" :args nil)))
+        (let ((gptel--tool-call-context
+               (list :call (list :name "Edit" :args nil)
+                     :ledger (make-hash-table :test 'equal)
+                     :buffer (current-buffer))))
           (gptel-agent-tools-tests--call "Edit" p "hello" "bye")))
       (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))
 
@@ -554,14 +559,17 @@ An out-of-band change after the visible Read is refused as stale."
   (gptel-agent-tools-tests--in-temp-dir
     (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (read-call (list :name "Read" :args `(:path ,p))))
-      (let ((gptel--current-tool-call read-call)
-            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (let ((gptel--tool-call-context
+             (list :call read-call
+                   :ledger (make-hash-table :test 'equal))))
         (gptel-agent-tools-tests--call "Read" p))
       (gptel-agent-tools-tests--write "a.txt" "changed\n")
       (with-temp-buffer
         (gptel-agent-tools-tests--render-call read-call "1\thello")
-        (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
-              (gptel--current-tool-call (list :name "Edit" :args nil)))
+        (let ((gptel--tool-call-context
+               (list :call (list :name "Edit" :args nil)
+                     :ledger (make-hash-table :test 'equal)
+                     :buffer (current-buffer))))
           (let ((err (should-error
                       (gptel-agent-tools-tests--call "Edit" p "changed" "bye"))))
             (should (string-match-p "changed on disk" (cadr err)))))))))
@@ -581,14 +589,17 @@ together they say evidence is found when present and only when present."
   (gptel-agent-tools-tests--in-temp-dir
     (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (read-call (list :name "Read" :args `(:path ,p))))
-      (let ((gptel--current-tool-call read-call)
-            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (let ((gptel--tool-call-context
+             (list :call read-call
+                   :ledger (make-hash-table :test 'equal))))
         (gptel-agent-tools-tests--call "Read" p))
       (with-temp-buffer
         (gptel-agent-tools-tests--render-call read-call "1\thello")
         (erase-buffer)                  ;the rewind
-        (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
-              (gptel--current-tool-call (list :name "Edit" :args nil)))
+        (let ((gptel--tool-call-context
+               (list :call (list :name "Edit" :args nil)
+                     :ledger (make-hash-table :test 'equal)
+                     :buffer (current-buffer))))
           (let ((err (should-error
                       (gptel-agent-tools-tests--call "Edit" p "hello" "bye"))))
             (should (string-match-p "has not been read" (cadr err)))))))))
@@ -602,13 +613,16 @@ reads and let it edit a file blind."
   (gptel-agent-tools-tests--in-temp-dir
     (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (read-call (list :name "Read" :args `(:path ,p))))
-      (let ((gptel--current-tool-call read-call)
-            (gptel--current-tool-ledger (make-hash-table :test 'equal)))
+      (let ((gptel--tool-call-context
+             (list :call read-call
+                   :ledger (make-hash-table :test 'equal))))
         (gptel-agent-tools-tests--call "Read" p))
       (with-temp-buffer
         (gptel-agent-tools-tests--render-call read-call "1\thello")
-        (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
-               (gptel--current-tool-call (list :name "Edit" :args nil))
+        (let* ((gptel--tool-call-context
+                (list :call (list :name "Edit" :args nil)
+                      :ledger (make-hash-table :test 'equal)
+                      :buffer (current-buffer)))
                (edit (gptel-tool-function
                       (gptel-agent--contextualize-tool
                        (gptel-get-tool "Edit") 'subagent))))
@@ -621,16 +635,37 @@ reads and let it edit a file blind."
           (should (equal (gptel-agent-tools-tests--slurp p) "bye\n")))))))
 
 (ert-deftest gptel-agent-tools-ledger-no-chat-buffer-still-refuses ()
-  "With no conversation to consult, an unread file is still refused.
+  "A call whose context names no conversation is still refused.
 The cross-request half degrades to today's behaviour rather than to a
-hole -- a caller applying tool calls from some other buffer finds no
-evidence and the guard fails closed."
+hole -- a context carrying no chat :buffer (a harness, a caller driving
+tool calls by hand) finds no evidence and the guard fails closed."
   (gptel-agent-tools-tests--in-temp-dir
-    (let ((gptel--current-tool-ledger (make-hash-table :test 'equal))
-          (gptel--current-tool-call nil)
+    (let ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
           (p (gptel-agent-tools-tests--write "a.txt" "hello\n")))
-      (with-temp-buffer
-        (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye"))))))
+      (should-error (gptel-agent-tools-tests--call "Edit" p "hello" "bye")))))
+
+(ert-deftest gptel-agent-tools-ledger-ambient-buffer-is-not-evidence ()
+  "Evidence comes from the call's own conversation, not the current buffer.
+A caller sitting in a buffer full of tool blocks must not lend that
+buffer's licence to a call whose context names no conversation: the
+walk keys off the context's :buffer alone, so whatever happens to be
+current at apply time cannot vouch for a read this request never saw."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
+           (read-call (list :name "Read" :args `(:path ,p))))
+      (let ((gptel--tool-call-context
+             (list :call read-call
+                   :ledger (make-hash-table :test 'equal))))
+        (gptel-agent-tools-tests--call "Read" p))
+      (with-temp-buffer                 ;a buffer that HAS the evidence...
+        (gptel-agent-tools-tests--render-call read-call "1\thello")
+        ;; ...is current while a call whose context does not name it
+        ;; is applied.
+        (let ((gptel--tool-call-context
+               (list :call (list :name "Edit" :args nil)
+                     :ledger (make-hash-table :test 'equal))))
+          (should-error
+           (gptel-agent-tools-tests--call "Edit" p "hello" "bye")))))))
 
 (ert-deftest gptel-agent-tools-ledger-async-tool-fails-closed ()
   "A ledgered tool that is async is refused, not silently unguarded.
@@ -640,7 +675,7 @@ being the wrapper's return value and the note has to move into the
 callback.  Failing loudly is what keeps that from being discovered as a
 guard that quietly governs nothing."
   (gptel-agent-tools-tests--in-temp-dir
-    (let* ((gptel--current-tool-ledger (make-hash-table :test 'equal))
+    (let* ((gptel--tool-call-context (list :ledger (make-hash-table :test 'equal)))
            (p (gptel-agent-tools-tests--write "a.txt" "hello\n"))
            (tool (gptel--copy-tool (gptel-get-tool "Read"))))
       (setf (gptel-tool-async tool) t)
