@@ -815,6 +815,10 @@ guard that quietly governs nothing."
 ;; already-registered copy.
 
 (ert-deftest gptel-agent-tools-context-binds-default-directory ()
+  ;; Strict mode off: this pins the legacy fail-open path, where the body
+  ;; itself runs over the context.  The binding property it asserts also
+  ;; carries the strict path -- the dispatcher reads the same binding --
+  ;; which `gptel-agent-tools-dispatch-sees-execution-context' covers.
   (gptel-agent-tools-tests--in-temp-dir
     (let* ((gptel--known-tools nil)
            (seen nil)
@@ -822,6 +826,7 @@ guard that quietly governs nothing."
            (tool (gptel-make-tool :name "CtxProbe" :description "p" :args nil
                                   :function (lambda () (setq seen default-directory))))
            (gptel-agent-execution-context-function (lambda () ctx))
+           (gptel-agent-execution-context-strict nil)
            (copy (gptel-agent--contextualize-tool tool)))
       (funcall (gptel-tool-function copy))
       (should (equal seen ctx))
@@ -829,6 +834,50 @@ guard that quietly governs nothing."
       (should (equal default-directory dir))
       ;; The shared tool keeps its unwrapped function.
       (should-not (eq (gptel-tool-function copy) (gptel-tool-function tool))))))
+
+(ert-deftest gptel-agent-tools-context-strict-refuses-undispatched ()
+  "A confined call with no dispatcher signals; the body never runs.
+
+This is the fail-closed policy: running the body over the context is a
+second, observably divergent servicing path for the same call (TRAMP
+coding fallbacks, shared-connection state), so by default it does not
+exist.  The refusal must also arrive with no dispatcher configured AT
+ALL -- the misconfigured-environment shape, which must fail loudly at
+first use rather than quietly fall back."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (body-ran nil)
+           (ctx (file-name-as-directory (expand-file-name "ctx" dir)))
+           (tool (gptel-make-tool :name "CtxProbe" :description "p" :args nil
+                                  :function (lambda () (setq body-ran t))))
+           (gptel-agent-execution-context-function (lambda () ctx))
+           (gptel-agent-tool-dispatch-function nil)
+           (copy (gptel-agent--contextualize-tool tool)))
+      (let ((err (should-error (funcall (gptel-tool-function copy)))))
+        (should (string-match-p "fail-closed" (cadr err))))
+      (should-not body-ran))))
+
+(ert-deftest gptel-agent-tools-context-strict-refuses-declined ()
+  "A dispatcher DECLINING a confined call refuses it the same way.
+The dispatcher is consulted first -- decline means \"not routed\", and
+in a confined context not-routed means not-run, never run-over-TRAMP."
+  (gptel-agent-tools-tests--in-temp-dir
+    (let* ((gptel--known-tools nil)
+           (body-ran nil) (consulted 0)
+           (ctx (file-name-as-directory (expand-file-name "ctx" dir)))
+           (tool (gptel-make-tool :name "CtxProbe" :description "p" :args nil
+                                  :function (lambda () (setq body-ran t))))
+           (gptel-agent-execution-context-function (lambda () ctx))
+           (gptel-agent-tool-dispatch-function
+            (lambda (_tl _args) (cl-incf consulted) nil))
+           (copy (gptel-agent--contextualize-tool tool)))
+      (should-error (funcall (gptel-tool-function copy)))
+      (should (= consulted 1))
+      (should-not body-ran)
+      ;; Outside any context the same decline still runs the body locally.
+      (let ((gptel-agent-execution-context-function nil))
+        (funcall (gptel-tool-function copy)))
+      (should body-ran))))
 
 (ert-deftest gptel-agent-tools-context-resolved-lazily ()
   ;; The copy is made while no context function is configured -- which is
@@ -847,8 +896,10 @@ guard that quietly governs nothing."
       (let ((gptel-agent-execution-context-function nil))
         (funcall (gptel-tool-function copy)))
       (should (equal seen dir))
-      ;; Configured later: same copy, now confined.
-      (let ((gptel-agent-execution-context-function (lambda () ctx)))
+      ;; Configured later: same copy, now confined (strict off to let
+      ;; the body itself show which directory reached it).
+      (let ((gptel-agent-execution-context-function (lambda () ctx))
+            (gptel-agent-execution-context-strict nil))
         (funcall (gptel-tool-function copy)))
       (should (equal seen ctx)))))
 
@@ -879,6 +930,7 @@ guard that quietly governs nothing."
                                               (setq seen default-directory)
                                               (funcall cb (concat "got " x)))))
            (gptel-agent-execution-context-function (lambda () ctx))
+           (gptel-agent-execution-context-strict nil)
            (copy (gptel-agent--contextualize-tool tool)))
       (funcall (gptel-tool-function copy) (lambda (r) (setq replied r)) "arg")
       (should (equal seen ctx))
@@ -892,6 +944,14 @@ guard that quietly governs nothing."
                                 :function #'ignore)))
     (should (member "Agent" gptel-agent-execution-context-exempt-tools))
     (should (eq (gptel-agent--contextualize-tool tool) tool))))
+
+(ert-deftest gptel-agent-tools-context-url-tools-exempt ()
+  ;; The url-retrieve tools are host-by-design and take no file path, so
+  ;; they are exempt rather than dispatched.  Under strict fail-closed
+  ;; every registered tool must be one or the other: this pins the
+  ;; classification so a confined chat does not lose them to refusals.
+  (dolist (name '("WebSearch" "WebFetch" "YouTube"))
+    (should (member name gptel-agent-execution-context-exempt-tools))))
 
 ;; The dispatch function is the whole-body counterpart of the context
 ;; binding: it rides the same wrapper on the same per-request copy, is
@@ -1019,8 +1079,11 @@ guard that quietly governs nothing."
       ;; Without a context the relative name misses (nothing at dir/probe.txt).
       (let ((gptel-agent-execution-context-function nil))
         (should-error (funcall (gptel-tool-function copy) "probe.txt")))
-      ;; With one, it reads the file inside the context.
-      (let ((gptel-agent-execution-context-function (lambda () ctx)))
+      ;; With one, it reads the file inside the context.  (Strict off:
+      ;; this drives the BODY over the context to show which directory
+      ;; relative names resolve against -- the legacy fail-open path.)
+      (let ((gptel-agent-execution-context-function (lambda () ctx))
+            (gptel-agent-execution-context-strict nil))
         (should (string-match-p "ctx-probe"
                                 (funcall (gptel-tool-function copy)
                                          "probe.txt")))))))

@@ -100,11 +100,15 @@ this feature is inert.
 When set, it is called with no arguments in the chat buffer each time an
 agent tool call is dispatched, and should return a directory -- possibly
 a TRAMP remote directory -- or nil.  A returned directory is bound as
-`default-directory' around the tool call, so the tool's file operations
-and processes run there: with a TRAMP container method (docker, podman
-or similar) this confines every tool call to the container while the
-chat session itself stays where it is.  Returning nil leaves that call
-unconfined.
+`default-directory' around the tool call and marks the call as
+CONFINED: it is how `gptel-agent-tool-dispatch-function' learns where
+the call belongs, and by default a confined call must be taken by that
+dispatcher or it signals (see
+`gptel-agent-execution-context-strict').  Only with strict mode
+disabled does the tool body itself run over the returned directory --
+with a TRAMP container method this confines the body's file
+operations and processes to the container, fail-open.  Returning nil
+leaves that call unconfined.
 
 The function is consulted per call rather than once per session, so it
 can key the context off the chat buffer's location -- for example,
@@ -119,17 +123,27 @@ absolute local path still acts on it directly."
   :group 'gptel-agent)
 
 (defcustom gptel-agent-execution-context-exempt-tools
-  '("Agent" "Eval" "Diagnostics" "TodoWrite" "Skill")
+  '("Agent" "Eval" "Diagnostics" "TodoWrite" "Skill"
+    "WebSearch" "WebFetch" "YouTube")
   "Tools that always run outside any execution context.
 
-These are the tools whose subject is the Emacs session or the agent
-harness itself rather than the working tree: delegation (\"Agent\" --
-the sub-agent's request must start on the host; the sub-agent's own
-tools are confined individually), Elisp evaluation and diagnostics in
-the running session (\"Eval\", \"Diagnostics\"), and session
-bookkeeping (\"TodoWrite\", \"Skill\").  Binding `default-directory'
-to a remote context around these confines nothing and can misdirect
-host-side work.
+These are the tools whose subject is the Emacs session, the agent
+harness, or the network rather than the working tree: delegation
+\(\"Agent\" -- the sub-agent's request must start on the host; the
+sub-agent's own tools are confined individually), Elisp evaluation and
+diagnostics in the running session (\"Eval\", \"Diagnostics\"),
+session bookkeeping (\"TodoWrite\", \"Skill\"), and the url-retrieve
+tools (\"WebSearch\", \"WebFetch\", \"YouTube\" -- the url stack lives
+host-side, and none of them takes a file path, so a directory binding
+confines nothing).  Binding `default-directory' to a remote context
+around these confines nothing and can misdirect host-side work.
+
+The exemption is a commitment, not a leftover: every tool is either
+exempt here or must be taken by `gptel-agent-tool-dispatch-function'
+when a context is in force (see
+`gptel-agent-execution-context-strict').  A new tool that is neither
+fails closed at first confined use, which is the intended pressure to
+classify it.
 
 \"Eval\" has its own confinement seam: `gptel-agent-eval-function' can
 retarget evaluation to another Emacs instance entirely, which is
@@ -137,6 +151,28 @@ stronger than any directory binding.
 
 See `gptel-agent-execution-context-function'."
   :type '(repeat string)
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-execution-context-strict t
+  "Non-nil means a confined tool call must be dispatched, or it errors.
+
+When the execution context function returns a context for a call and
+no dispatcher takes it (`gptel-agent-tool-dispatch-function' unset, or
+it declines), the call signals an error instead of running the tool
+body with `default-directory' bound to the context.
+
+Running the body over the context -- typically a TRAMP remote
+directory -- is fail-open confinement: it holds only while every file
+operation in the body consults file name handlers, and its transfer
+machinery (coding negotiation, base64 fallbacks, one shared connection)
+diverges observably from an in-container runner.  A divergence between
+two servicing paths for the same call is a correctness and security
+surface, so the default refuses the weaker path outright: a confined
+call is serviced inside the boundary or not at all.
+
+Set to nil only for a deliberately TRAMP-serviced setup with no
+runner, accepting the fail-open trade."
+  :type 'boolean
   :group 'gptel-agent)
 
 (defcustom gptel-agent-eval-function nil
@@ -169,12 +205,14 @@ execution context's `default-directory' binding, if any).
 When set, it is called with TOOL (the `gptel-tool' struct) and ARGS --
 the exact argument list the tool's function would receive, including
 the leading callback for an async tool -- in the chat buffer, with
-`default-directory' already bound to the execution context.  Return nil
-to decline, in which case the tool's own function runs locally as
-usual.  To own the call, return a cons cell (handled . RESULT): for a
-sync tool RESULT is used as the tool call's result; for an async tool
-the function must have arranged for the callback to be called exactly
-once, and RESULT is ignored.
+`default-directory' already bound to the execution context.  Return
+nil to decline: outside any execution context the tool's own function
+then runs locally as usual, but a declined call INSIDE a context
+signals instead of running the body over it (see
+`gptel-agent-execution-context-strict').  To own the call, return a
+cons cell (handled . RESULT): for a sync tool RESULT is used as the
+tool call's result; for an async tool the function must have arranged
+for the callback to be called exactly once, and RESULT is ignored.
 
 This is the whole-body counterpart of
 `gptel-agent-execution-context-function': instead of confining a
@@ -1124,9 +1162,12 @@ initiation."
           (fn (gptel-tool-function tool)))
       (setf (gptel-tool-function copy)
             (lambda (&rest args)
-              (let ((default-directory (gptel-agent--execution-context))
-                    (gptel-agent--in-subagent-call
-                     (or subagent gptel-agent--in-subagent-call)))
+              (let* ((context (and gptel-agent-execution-context-function
+                                   (funcall
+                                    gptel-agent-execution-context-function)))
+                     (default-directory (or context default-directory))
+                     (gptel-agent--in-subagent-call
+                      (or subagent gptel-agent--in-subagent-call)))
                 ;; Read-before-write guard around the whole call, inside
                 ;; the context binding it resolves paths against.  It
                 ;; wraps the dispatch below rather than sitting in the
@@ -1139,12 +1180,23 @@ initiation."
                    ;; `gptel-agent-tool-dispatch-function'); the cons
                    ;; wrapping distinguishes "handled, result is nil"
                    ;; from "declined".
-                   (if-let* ((handled
-                              (and gptel-agent-tool-dispatch-function
-                                   (funcall gptel-agent-tool-dispatch-function
-                                            tool args))))
-                       (cdr handled)
-                     (apply fn args)))))))
+                   (let ((handled
+                          (and gptel-agent-tool-dispatch-function
+                               (funcall gptel-agent-tool-dispatch-function
+                                        tool args))))
+                     (cond
+                      (handled (cdr handled))
+                      ;; A confined call that no dispatcher took: refuse.
+                      ;; Running the body here, over the context, is the
+                      ;; fail-open TRAMP servicing path -- a second,
+                      ;; observably divergent implementation of the same
+                      ;; call (see
+                      ;; `gptel-agent-execution-context-strict').
+                      ((and context gptel-agent-execution-context-strict)
+                       (error "%s is confined to %s, and no dispatcher took \
+the call; tool bodies do not run over the execution context (fail-closed)"
+                              (gptel-tool-name tool) context))
+                      (t (apply fn args)))))))))
       copy)))
 
 (defun gptel-agent--rebase-path (path)

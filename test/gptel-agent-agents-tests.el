@@ -267,7 +267,11 @@ and configuring one afterward confines it with no re-registration."
                 (insert "ctx-probe\n")
                 (write-region nil nil (expand-file-name "probe.txt" dir)
                               nil 'silent))
-              (let ((gptel-agent-execution-context-function (lambda () dir)))
+              ;; Strict off: the probe drives the BODY over the context
+              ;; to show the registered copy picked the binding up; the
+              ;; strict path itself is covered by the tools suite.
+              (let ((gptel-agent-execution-context-function (lambda () dir))
+                    (gptel-agent-execution-context-strict nil))
                 (should (string-match-p
                          "ctx-probe"
                          (funcall (gptel-tool-function read-copy)
