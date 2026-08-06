@@ -1243,5 +1243,79 @@ in a confined context not-routed means not-run, never run-over-TRAMP."
 ;; there is no second encoding to pin: the alist does not describe what the
 ;; bodies do, it is what happens.
 
+;;;; Url tools: libxml guard and the fetch error path
+
+(defmacro gptel-agent-tools-tests--with-libxml (available &rest body)
+  "Run BODY with `libxml-available-p' reporting AVAILABLE.
+Controls the guard explicitly so the suite's verdicts do not depend on
+which Emacs runs it (stock with libxml2, stock without, guilemacs)."
+  (declare (indent 1))
+  `(cl-letf (((symbol-function 'libxml-available-p)
+              (lambda () ,available)))
+     ,@body))
+
+(ert-deftest gptel-agent-tools-url-guard-refuses-without-libxml ()
+  "All three url tools report a readable error instead of fetching."
+  (gptel-agent-tools-tests--with-libxml nil
+    (cl-letf (((symbol-function 'url-retrieve)
+               (lambda (&rest _) (ert-fail "url-retrieve reached past the guard"))))
+      (dolist (call '((gptel-agent--web-search-eww "WebSearch" "query")
+                     (gptel-agent--read-url "WebFetch" "https://example.com")
+                     (gptel-agent--yt-read-url "YouTube"
+                                               "https://youtube.com/watch?v=x")))
+        (pcase-let ((`(,fn ,name ,arg) call)
+                    (results nil))
+          (funcall fn (lambda (r) (push r results)) arg)
+          (should (= 1 (length results)))
+          (should (string-match-p "requires HTML/XML parsing" (car results)))
+          (should (string-match-p name (car results))))))))
+
+(ert-deftest gptel-agent-tools-url-guard-inert-when-available ()
+  "With libxml available the guard lets the fetch proceed."
+  (gptel-agent-tools-tests--with-libxml t
+    (let (fetched)
+      (cl-letf (((symbol-function 'gptel-agent--fetch-with-timeout)
+                 (lambda (url &rest _) (setq fetched url) nil)))
+        (gptel-agent--read-url #'ignore "https://example.com")
+        (should (equal fetched "https://example.com"))))))
+
+(defun gptel-agent-tools-tests--fetch-sync (url-cb)
+  "Drive `gptel-agent--fetch-with-timeout' with a synchronous fake url stack.
+URL-CB is the callback under test.  Returns (RESULTS . BUFFER-LIVE-P):
+every tool-callback invocation in order, and whether the fake response
+buffer survived."
+  (let (results resp-buf)
+    (cl-letf (((symbol-function 'url-retrieve)
+               (lambda (_url cb &optional cbargs _silent)
+                 (setq resp-buf (generate-new-buffer " *fake-url-response*"))
+                 (with-current-buffer resp-buf
+                   (apply cb nil cbargs))
+                 resp-buf)))
+      (gptel-agent--fetch-with-timeout
+       "https://example.invalid" url-cb
+       (lambda (r) (push r results)) "Test fetch"))
+    (cons (nreverse results) (buffer-live-p resp-buf))))
+
+(ert-deftest gptel-agent-tools-fetch-error-reports-and-cleans-up ()
+  "A signal out of the url callback reports through the tool callback.
+This is the shape that used to wedge the request: the error escaped
+into the process filter after the timer was already cancelled, so no
+path was left that could complete the tool call."
+  (pcase-let ((`(,results . ,live)
+               (gptel-agent-tools-tests--fetch-sync
+                (lambda (_cb) (error "Unbound variable: libxml-parse-html-region")))))
+    (should (= 1 (length results)))
+    (should (string-match-p "Error: Test fetch failed with error" (car results)))
+    (should (string-match-p "libxml-parse-html-region" (car results)))
+    (should-not live)))
+
+(ert-deftest gptel-agent-tools-fetch-reports-at-most-once ()
+  "A callback that reports and then signals produces exactly one result."
+  (pcase-let ((`(,results . ,live)
+               (gptel-agent-tools-tests--fetch-sync
+                (lambda (cb) (funcall cb "ok") (error "after the fact")))))
+    (should (equal results '("ok")))
+    (should-not live)))
+
 (provide 'gptel-agent-tools-tests)
 ;;; gptel-agent-tools-tests.el ends here

@@ -515,24 +515,60 @@ Partial output (STDOUT+STDERR):\n%s"
 
 ;;; Web tools
 
+(defun gptel-agent--libxml-guard (tool-cb tool-name)
+  "Report through TOOL-CB when this Emacs cannot parse HTML/XML.
+
+The url tools render their results with the libxml parsing functions,
+which exist only in an Emacs built with libxml2 (`libxml-available-p'
+itself is absent from other builds).  Returns non-nil after calling
+TOOL-CB with a readable tool error if parsing is unavailable, so
+callers can guard their entry point; without this the parse call would
+signal inside url-retrieve's process filter, where no tool callback
+can be reached and the tool call never completes."
+  (unless (and (fboundp 'libxml-available-p) (libxml-available-p))
+    (funcall tool-cb
+             (format "Error: %s requires HTML/XML parsing (libxml), \
+which this Emacs does not provide" tool-name))
+    t))
+
 (defun gptel-agent--fetch-with-timeout (url url-cb tool-cb failed-msg &rest args)
   "Fetch URL and call URL-CB in the result buffer.
 
 Call TOOL-CB if there is an error or a timeout.  TOOL-CB and ARGS are
 passed to URL-CB.  FAILED-MSG is a fragment used for messaging.  Handles
-cleanup."
-  (let* ((timeout 30) timer done
+cleanup.
+
+TOOL-CB is called at most once, whichever of the timeout, the fetch
+error path, URL-CB itself, or an error signalled out of URL-CB gets
+there first.  The last case matters most: url-retrieve runs its
+callback inside the connection's process filter, so an escaping signal
+would otherwise cancel the timer on its way out and leave the tool
+call pending forever, with no path left that could ever complete it."
+  (let* ((timeout 30) timer done reported
          (inherit-process-coding-system t)
+         (report (lambda (result)
+                   (unless reported
+                     (setq reported t)
+                     (funcall tool-cb result))))
          (proc-buffer
           (url-retrieve
            url (lambda (status)
                  (setq done t)
                  (when timer (cancel-timer timer))
-                 (if-let* ((err (plist-get status :error)))
-                     (funcall tool-cb
-                              (format "Error: %s failed with error: %S" failed-msg err))
-                   (apply url-cb tool-cb args))
-                 (kill-buffer (current-buffer)))
+                 (let ((resp-buffer (current-buffer)))
+                   (unwind-protect
+                       (if-let* ((err (plist-get status :error)))
+                           (funcall report
+                                    (format "Error: %s failed with error: %S"
+                                            failed-msg err))
+                         (condition-case errdata
+                             (apply url-cb report args)
+                           (error
+                            (funcall report
+                                     (format "Error: %s failed with error: %S"
+                                             failed-msg errdata)))))
+                     (when (buffer-live-p resp-buffer)
+                       (kill-buffer resp-buffer)))))
            args 'silent)))
     (setq timer
           (run-at-time
@@ -544,7 +580,7 @@ cleanup."
                (funcall
                 cb (format "Error: %s timed out after %d seconds."
                            failed-msg timeout))))
-           proc-buffer tool-cb))
+           proc-buffer report))
     proc-buffer))
 
 ;;;; Web search
@@ -569,21 +605,22 @@ cleanup."
 
 Call TOOL-CB with the results as a string.  QUERY is the search string.
 COUNT is the number of results to return (default 5)."
-  ;; No more than two active searches at one time
-  (setq gptel-agent--web-search-active
-        (cl-delete-if-not
-         (lambda (buf) (and (buffer-live-p buf)
-                       (process-live-p (get-buffer-process buf))))
-         gptel-agent--web-search-active))
-  (if (>= (length gptel-agent--web-search-active) 2)
-      (progn (message "Web search: waiting for turn")
-             (run-at-time 5 nil #'gptel-agent--web-search-eww
-                          tool-cb query count))
-    (push (gptel-agent--fetch-with-timeout
-           (concat eww-search-prefix (url-hexify-string query))
-           #'gptel-agent--web-search-eww-callback
-           tool-cb (format "Web search for \"%s\"" query))
-          gptel-agent--web-search-active)))
+  (unless (gptel-agent--libxml-guard tool-cb "WebSearch")
+    ;; No more than two active searches at one time
+    (setq gptel-agent--web-search-active
+          (cl-delete-if-not
+           (lambda (buf) (and (buffer-live-p buf)
+                         (process-live-p (get-buffer-process buf))))
+           gptel-agent--web-search-active))
+    (if (>= (length gptel-agent--web-search-active) 2)
+        (progn (message "Web search: waiting for turn")
+               (run-at-time 5 nil #'gptel-agent--web-search-eww
+                            tool-cb query count))
+      (push (gptel-agent--fetch-with-timeout
+             (concat eww-search-prefix (url-hexify-string query))
+             #'gptel-agent--web-search-eww-callback
+             tool-cb (format "Web search for \"%s\"" query))
+            gptel-agent--web-search-active))))
 
 (defun gptel-agent--web-fix-unreadable ()
   "Replace invalid characters from point to end in current buffer."
@@ -625,22 +662,23 @@ COUNT is the number of results to return (default 5)."
 ;;;; Read URLs
 (defun gptel-agent--read-url (tool-cb url)
   "Fetch URL text and call TOOL-CB with it."
-  (gptel-agent--fetch-with-timeout
-   url
-   (lambda (cb)
-     (goto-char (point-min)) (forward-paragraph)
-     (condition-case errdata
-         (let ((dom (libxml-parse-html-region (point) (point-max))))
-           (with-temp-buffer
-             (eww-score-readability dom)
-             (shr-insert-document (eww-highest-readability dom))
-             (decode-coding-region (point-min) (point-max) 'utf-8)
-             (funcall
-              cb (buffer-substring-no-properties
-                  (point-min) (point-max)))))
-       (error (funcall cb (format "Error: Request failed with error data:\n%S"
-                                  errdata)))))
-   tool-cb (format "Fetch for \"%s\"" url)))
+  (unless (gptel-agent--libxml-guard tool-cb "WebFetch")
+    (gptel-agent--fetch-with-timeout
+     url
+     (lambda (cb)
+       (goto-char (point-min)) (forward-paragraph)
+       (condition-case errdata
+           (let ((dom (libxml-parse-html-region (point) (point-max))))
+             (with-temp-buffer
+               (eww-score-readability dom)
+               (shr-insert-document (eww-highest-readability dom))
+               (decode-coding-region (point-min) (point-max) 'utf-8)
+               (funcall
+                cb (buffer-substring-no-properties
+                    (point-min) (point-max)))))
+         (error (funcall cb (format "Error: Request failed with error data:\n%S"
+                                    errdata)))))
+     tool-cb (format "Fetch for \"%s\"" url))))
 
 ;;;; Fetch youtube transcript
 (defun gptel-agent--yt-parse-captions (xml-string)
@@ -802,16 +840,17 @@ Call CALLBACK with formatted result containing DESCRIPTION and transcript."
   "Fetch YouTube metadata and transcript for URL, calling CALLBACK with result.
 CALLBACK is called with a markdown-formatted string containing the video
 description and transcript formatted as timestamped paragraphs."
-  (if-let* ((video-id
-             (and (string-match
-                   (rx bol (opt "http" (opt "s") "://")
-                       (opt "www.") "youtu" (or ".be" "be.com") "/"
-                       (opt "watch?v=")
-                       (group (one-or-more (not (any "?&")))))
-                   url)
-                  (match-string 1 url))))
-      (gptel-agent--yt-fetch-watch-page callback video-id)
-    (funcall callback "Error: Invalid YouTube URL")))
+  (unless (gptel-agent--libxml-guard callback "YouTube")
+    (if-let* ((video-id
+               (and (string-match
+                     (rx bol (opt "http" (opt "s") "://")
+                         (opt "www.") "youtu" (or ".be" "be.com") "/"
+                         (opt "watch?v=")
+                         (group (one-or-more (not (any "?&")))))
+                     url)
+                    (match-string 1 url))))
+        (gptel-agent--yt-fetch-watch-page callback video-id)
+      (funcall callback "Error: Invalid YouTube URL"))))
 
 ;;; Code tools
 ;;;; Diagnostics from flymake
